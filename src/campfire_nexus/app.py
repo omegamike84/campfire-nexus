@@ -368,9 +368,11 @@ def _aggregate_feature_flags_sql(session: Session, cutoff: int) -> dict[str, int
     if dialect_name == "postgresql":
         stmt = text(
             "SELECT flag, COUNT(*) AS cnt "
-            "FROM telemetry_reports, json_array_elements_text(feature_flags_json) AS flag "
+            "FROM telemetry_reports, json_array_elements_text("
+            "CASE WHEN json_typeof(feature_flags_json) = 'array' "
+            "THEN feature_flags_json ELSE '[]'::json END"
+            ") AS flag "
             "WHERE reported_at >= :cutoff "
-            "AND json_typeof(feature_flags_json) = 'array' "
             "AND flag != '' "
             "GROUP BY flag"
         )

@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -18,6 +18,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 
 from campfire_nexus.app import (
+    _aggregate_feature_flags_sql,
     _compute_mutual_edges,
     _create_db_engine,
     create_app,
@@ -347,6 +348,80 @@ def test_telemetry_summary_sql_group_by_correctness(tmp_path: Path):
             "SELECT telemetry_reports.id, telemetry_reports.install_hash" in sql
             for sql in executed_sql
         )
+
+
+def test_aggregate_feature_flags_sql_dialect_guards(tmp_path: Path):
+    cutoff = 1_700_000_000
+
+    # PostgreSQL: CASE guard wraps json_array_elements_text argument so non-array JSON never crashes
+    pg_session = MagicMock()
+    pg_session.bind.dialect.name = "postgresql"
+    pg_session.execute.return_value.all.return_value = [("workshop", 2), ("federation", 1)]
+    pg_result = _aggregate_feature_flags_sql(pg_session, cutoff)
+    assert pg_result == {"federation": 1, "workshop": 2}
+    pg_stmt, pg_params = pg_session.execute.call_args.args
+    pg_sql = str(pg_stmt)
+    assert "CASE WHEN json_typeof(feature_flags_json) = 'array'" in pg_sql
+    assert "THEN feature_flags_json ELSE '[]'::json END" in pg_sql
+    assert "json_array_elements_text(CASE WHEN json_typeof(feature_flags_json) = 'array'" in pg_sql
+    assert "reported_at >= :cutoff" in pg_sql
+    assert pg_params == {"cutoff": cutoff}
+
+    # Fallback (non-PG / non-SQLite) branch: filters by retention window cutoff
+    other_session = MagicMock()
+    other_session.bind.dialect.name = "other"
+    other_session.execute.return_value.all.return_value = [("alpha", 3)]
+    other_result = _aggregate_feature_flags_sql(other_session, cutoff)
+    assert other_result == {"alpha": 3}
+    other_stmt, other_params = other_session.execute.call_args.args
+    other_sql = str(other_stmt)
+    assert "reported_at >=" in other_sql
+    assert "reported_at >= :cutoff" in other_sql
+    assert other_params == {"cutoff": cutoff}
+
+    # SQLite: non-array JSON rows and empty/non-text elements are safely skipped
+    app, clock, _, _ = _make_nexus(tmp_path)
+    with TestClient(app):
+        sf: sessionmaker = app.state.session_factory
+        now = clock.now
+        with sf() as session:
+            session.add_all(
+                [
+                    TelemetryReport(
+                        install_hash="a" * 32,
+                        server_version="1.0.0",
+                        os_name="linux",
+                        arch="x86_64",
+                        active_campfire_rooms=1,
+                        occupancy_bucket="0",
+                        feature_flags_json={"not": "an array"},  # type: ignore[arg-type]
+                        reported_at=now - 10,
+                    ),
+                    TelemetryReport(
+                        install_hash="b" * 32,
+                        server_version="1.0.0",
+                        os_name="linux",
+                        arch="x86_64",
+                        active_campfire_rooms=1,
+                        occupancy_bucket="0",
+                        feature_flags_json="scalar-string",  # type: ignore[arg-type]
+                        reported_at=now - 10,
+                    ),
+                    TelemetryReport(
+                        install_hash="c" * 32,
+                        server_version="1.0.0",
+                        os_name="linux",
+                        arch="x86_64",
+                        active_campfire_rooms=1,
+                        occupancy_bucket="0",
+                        feature_flags_json=["ok_flag", "", 42, None],  # type: ignore[list-item]
+                        reported_at=now - 10,
+                    ),
+                ]
+            )
+            session.commit()
+        with sf() as session:
+            assert _aggregate_feature_flags_sql(session, now - 60) == {"ok_flag": 1}
 
 
 # ---------------------------------------------------------------------------
