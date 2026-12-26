@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Campfire Nexus — Campsite Directory &amp; Telemetry</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="ember-dot" aria-hidden="true"></span>
+        <div>
+          <h1>Campfire Nexus</h1>
+          <p class="subtitle">PQ-Signed Community Directory &amp; Zero-PII Telemetry</p>
+        </div>
+      </div>
+      <nav class="header-nav" aria-label="Primary">
+        <a href="#directory">Directory</a>
+        <a href="#telemetry">Telemetry</a>
+        <a href="#report">Report Abuse</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="directory" class="panel" aria-labelledby="directory-heading">
+      <div class="section-head">
+        <h2 id="directory-heading">Active Campfires</h2>
+        <span id="directory-count" class="badge">0 listed</span>
+      </div>
+
+      <form id="filter-form" class="filter-bar" autocomplete="off">
+        <label class="field">
+          <span>Search</span>
+          <input id="filter-q" type="search" name="q" placeholder="name, domain, description">
+        </label>
+        <label class="field">
+          <span>Tag</span>
+          <input id="filter-tag" type="text" name="tag" placeholder="cozy">
+        </label>
+        <label class="field">
+          <span>Theme</span>
+          <input id="filter-theme" type="text" name="theme" placeholder="forest_camp_v1">
+        </label>
+        <label class="field field-small">
+          <span>Min Seats</span>
+          <input id="filter-seats" type="number" name="min_open_seats" min="0" max="1024" value="0">
+        </label>
+        <button type="submit" class="btn btn-primary">Filter</button>
+      </form>
+
+      <p id="directory-status" class="muted" role="status"></p>
+      <div id="server-grid" class="server-grid" aria-live="polite"></div>
+
+      <div class="trails-block">
+        <h3>Mutual Portal Trails</h3>
+        <ul id="edges-list" class="edges-list"></ul>
+      </div>
+    </section>
+
+    <section id="telemetry" class="panel" aria-labelledby="telemetry-heading">
+      <div class="section-head">
+        <h2 id="telemetry-heading">Anonymous Network Telemetry</h2>
+        <span class="badge badge-muted">30-day rolling · Zero PII</span>
+      </div>
+      <div class="stat-grid" id="telemetry-stats"></div>
+      <div class="histogram-grid">
+        <div class="histogram-card">
+          <h3>Occupancy Buckets</h3>
+          <div id="hist-occupancy"></div>
+        </div>
+        <div class="histogram-card">
+          <h3>Server Versions</h3>
+          <div id="hist-versions"></div>
+        </div>
+        <div class="histogram-card">
+          <h3>OS / Arch</h3>
+          <div id="hist-os"></div>
+          <div id="hist-arch" class="sub-hist"></div>
+        </div>
+        <div class="histogram-card">
+          <h3>Feature Flags</h3>
+          <div id="hist-flags"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="report" class="panel" aria-labelledby="report-heading">
+      <div class="section-head">
+        <h2 id="report-heading">Report Abuse</h2>
+      </div>
+      <p class="muted">
+        Reports are reviewed privately by the Nexus operator. Admin contact addresses are never published.
+      </p>
+      <form id="report-form" class="report-form" autocomplete="off">
+        <label class="field">
+          <span>Server Domain</span>
+          <input id="report-domain" type="text" required maxlength="253" placeholder="example.org">
+        </label>
+        <label class="field">
+          <span>Reason</span>
+          <select id="report-reason" required>
+            <option value="spam">Spam or unsolicited promotion</option>
+            <option value="harassment">Harassment or abuse</option>
+            <option value="impersonation">Impersonation</option>
+            <option value="illegal">Illegal content</option>
+            <option value="other">Other</option>
+          </select>
+        </label>
+        <label class="field field-wide">
+          <span>Details (optional)</span>
+          <textarea id="report-details" rows="3" maxlength="2000" placeholder="Provide concise context"></textarea>
+        </label>
+        <button type="submit" class="btn btn-secondary">Submit Report</button>
+      </form>
+      <p id="report-status" class="muted" role="status"></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>
+        Every listed server card is signed with Hybrid <strong>Ed25519 + ML-DSA-65</strong>.
+        No IP addresses, usernames, or private contacts are exposed.
+      </p>
+    </div>
+  </footer>
+</body>
+</html>

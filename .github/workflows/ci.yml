@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  lint-and-test:
+    name: Nexus Lint & Test (Python 3.12 / OpenSSL 3.5+)
+    runs-on: ubuntu-latest
+    # Debian Trixie ships OpenSSL 3.5+ natively with FIPS 204 (ML-DSA-65).
+    container:
+      image: python:3.12-slim-trixie
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: nexus
+
+      - name: Checkout campfire-server (for live cross-repo contract tests)
+        uses: actions/checkout@v4
+        with:
+          repository: omegamike84/campfire-server
+          ref: dev
+          path: campfire-server
+
+      - name: Verify OpenSSL 3.5+ PQC availability
+        run: openssl version -a
+
+      - name: Install package and dev dependencies
+        working-directory: nexus
+        run: pip install --no-cache-dir "../campfire-server" "." pytest pytest-asyncio ruff
+
+      - name: Lint (ruff check)
+        working-directory: nexus
+        run: ruff check src tests
+
+      - name: Verify Alembic migration round-trip on SQLite
+        working-directory: nexus
+        env:
+          NEXUS_DATABASE_URL: sqlite:////tmp/nexus_ci.db
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Run pytest suite
+        working-directory: nexus
+        env:
+          PYTHONPATH: src:../campfire-server/src
+        run: pytest -v tests

@@ -1,0 +1,158 @@
+"""Pydantic v2 request/response schemas for campfire-nexus."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+OccupancyBucket = Literal["0", "1-5", "6-15", "16-50", "51+"]
+_FEATURE_FLAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+
+
+class CheckinRequest(BaseModel):
+    """Check-in payload containing a PQ-signed server card envelope & optional private contact."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    card: dict[str, Any]
+    signature: str = Field(min_length=1, max_length=8192)
+    admin_contact: str | None = Field(default=None, max_length=254)
+
+    @field_validator("admin_contact")
+    @classmethod
+    def _strip_contact(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip()
+
+
+class CheckinResponse(BaseModel):
+    status: Literal["listed"] = "listed"
+    domain: str
+    expires_at: str
+    verified_at: int
+    admin_contact_stored: bool
+
+
+class UnlistProofRequest(BaseModel):
+    """PQ-signed proof authorizing self-removal of a server listing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["unlist"]
+    domain: str = Field(min_length=1, max_length=253)
+    timestamp: int
+    nonce: str = Field(min_length=8, max_length=128)
+    signature: str = Field(min_length=1, max_length=8192)
+
+
+class UnlistResponse(BaseModel):
+    status: Literal["unlisted"] = "unlisted"
+    domain: str
+
+
+class TelemetryPayload(BaseModel):
+    """Strict zero-PII anonymous telemetry schema (rejects any extra fields with 422)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1]
+    install_hash: str = Field(pattern=r"^[0-9a-f]{32}$")
+    server_version: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._+-]+$")
+    os_name: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
+    arch: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
+    active_campfire_rooms: int = Field(ge=0, le=100_000)
+    occupancy_bucket: OccupancyBucket
+    feature_flags: list[str] = Field(default_factory=list)
+
+    @field_validator("feature_flags")
+    @classmethod
+    def _validate_feature_flags(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("At most 32 feature_flags entries are permitted")
+        cleaned: set[str] = set()
+        for flag in value:
+            if not isinstance(flag, str) or not _FEATURE_FLAG_RE.fullmatch(flag):
+                raise ValueError(f"Invalid feature flag: {flag!r}")
+            cleaned.add(flag)
+        return sorted(cleaned)
+
+
+class TelemetryAckResponse(BaseModel):
+    status: Literal["accepted"] = "accepted"
+    reported_at: int
+
+
+class DirectoryEdge(BaseModel):
+    source: str
+    target: str
+
+
+class DirectoryResponse(BaseModel):
+    cards: list[dict[str, Any]]
+    edges: list[DirectoryEdge]
+    total: int
+    generated_at: str
+
+
+class TelemetrySummaryResponse(BaseModel):
+    total_reporting_installs: int
+    active_listed_servers: int
+    total_active_campfire_rooms: int
+    server_versions: dict[str, int]
+    os_names: dict[str, int]
+    architectures: dict[str, int]
+    occupancy_buckets: dict[str, int]
+    feature_flags: dict[str, int]
+    window_seconds: int
+    generated_at: int
+
+
+class AbuseReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(min_length=1, max_length=253)
+    reason: str = Field(min_length=2, max_length=64)
+    details: str = Field(default="", max_length=2000)
+
+
+class AbuseReportResponse(BaseModel):
+    id: str
+    domain: str
+    status: str
+    created_at: int
+
+
+class AdminReportItem(BaseModel):
+    id: str
+    domain: str
+    reason: str
+    details: str
+    status: str
+    created_at: int
+
+
+class AdminReportsResponse(BaseModel):
+    reports: list[AdminReportItem]
+    total: int
+
+
+class AdminDelistRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="delisted_by_operator", min_length=1, max_length=512)
+
+
+class AdminListingStatusResponse(BaseModel):
+    domain: str
+    status: str
+    reason: str | None = None
+    updated_at: int
+
+
+class AdminContactResponse(BaseModel):
+    domain: str
+    admin_contact: str | None
+    updated_at: int | None

@@ -1,0 +1,116 @@
+"""SQLAlchemy 2.x ORM models for campfire-nexus (SQLite & PostgreSQL compatible)."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    Uuid,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    """Declarative base for all Nexus tables."""
+
+
+class DirectoryListing(Base):
+    """Publicly discoverable PQ-signed Campfire server listing."""
+
+    __tablename__ = "directory_listings"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    domain: Mapped[str] = mapped_column(String(253), nullable=False, unique=True, index=True)
+    api_base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    community_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    public_link: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    require_invite: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    server_sig_fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    listed_rooms_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    linked_portals_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    card_envelope_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
+    delist_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    issued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    verified_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_checkin_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_directory_listings_status_expires", "status", "expires_at"),
+    )
+
+
+class AdminContactInternal(Base):
+    """Strictly private AES-256-GCM encrypted admin contact info (never publicly exposed)."""
+
+    __tablename__ = "admin_contacts_internal"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    domain: Mapped[str] = mapped_column(
+        String(253),
+        ForeignKey("directory_listings.domain", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    contact_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    contact_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class AbuseReport(Base):
+    """Publicly submitted abuse report for operator moderation review."""
+
+    __tablename__ = "abuse_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    domain: Mapped[str] = mapped_column(String(253), nullable=False, index=True)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="open", index=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class TelemetryReport(Base):
+    """Anonymous zero-PII telemetry heartbeat keyed only by 32-hex install_hash."""
+
+    __tablename__ = "telemetry_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    install_hash: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
+    server_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    os_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    arch: Mapped[str] = mapped_column(String(32), nullable=False)
+    active_campfire_rooms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    occupancy_bucket: Mapped[str] = mapped_column(String(16), nullable=False)
+    feature_flags_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    reported_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+
+
+class UnlistReplayNonce(Base):
+    """Replay protection cache for PQ-signed self-unlist requests."""
+
+    __tablename__ = "unlist_replay_nonces"
+
+    nonce_hash: Mapped[str] = mapped_column(String(96), primary_key=True)
+    domain: Mapped[str] = mapped_column(String(253), nullable=False, index=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

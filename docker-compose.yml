@@ -1,0 +1,98 @@
+# Campfire Nexus — Self-Hostable Directory & Zero-PII Telemetry Service
+# Multi-arch: linux/amd64 + linux/arm64 (python:3.12-slim-trixie, OpenSSL 3.5+)
+#
+# Quick start:
+#   export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+#   export NEXUS_SECRET_KEY=$(openssl rand -hex 32)
+#   export NEXUS_ADMIN_TOKEN=$(openssl rand -hex 32)
+#   docker compose up -d --build
+#   docker compose exec nexus alembic upgrade head
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    shm_size: 128m
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexus}
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment or .env}
+    volumes:
+      - nexus_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U \"${POSTGRES_USER:-nexus}\" -d \"${POSTGRES_DB:-nexus}\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - internal_db_net
+
+  nexus:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      HOME: /tmp
+      NEXUS_ENVIRONMENT: ${NEXUS_ENVIRONMENT:-production}
+      NEXUS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in environment or .env}@postgres:5432/${POSTGRES_DB:-nexus}
+      NEXUS_SECRET_KEY: ${NEXUS_SECRET_KEY:?Set NEXUS_SECRET_KEY in environment or .env}
+      NEXUS_ADMIN_TOKEN: ${NEXUS_ADMIN_TOKEN:?Set NEXUS_ADMIN_TOKEN in environment or .env}
+      NEXUS_ALLOWLIST: ${NEXUS_ALLOWLIST:-}
+      NEXUS_MAX_CARD_TTL_SECONDS: ${NEXUS_MAX_CARD_TTL_SECONDS:-86400}
+      NEXUS_TRUST_PROXY_HEADERS: ${NEXUS_TRUST_PROXY_HEADERS:-false}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+    ports:
+      - "${NEXUS_BIND_ADDR:-127.0.0.1}:${NEXUS_PORT:-8080}:8080/tcp"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal_db_net
+      - egress_net
+
+volumes:
+  nexus_pg_data:
+
+networks:
+  internal_db_net:
+    internal: true
+  egress_net:
