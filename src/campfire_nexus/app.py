@@ -8,17 +8,19 @@ import hmac
 import json
 import logging
 import time
-from collections import Counter
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, delete, event, func, select
+from sqlalchemy import create_engine, delete, event, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -75,6 +77,7 @@ logger = logging.getLogger("campfire_nexus")
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TELEMETRY_WINDOW_SECONDS = 30 * 86400
+_ABUSE_REPORT_RETENTION_SECONDS = 90 * 86400
 _OCCUPANCY_BUCKETS = ("0", "1-5", "6-15", "16-50", "51+")
 _HTML_CSP = (
     "default-src 'self'; "
@@ -88,13 +91,224 @@ _HTML_CSP = (
     "frame-ancestors 'none'; "
     "form-action 'self'"
 )
+_API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
+class _PortalNode(Protocol):
+    domain: str
+    linked_portals_json: list[str] | tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectorySnapshotItem:
+    domain: str
+    tags_lower: frozenset[str]
+    listed_rooms_json: tuple[dict[str, Any], ...]
+    linked_portals_json: tuple[str, ...]
+    card_envelope_json: dict[str, Any]
+    search_haystack: str
+    expires_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectorySnapshot:
+    items: tuple[_DirectorySnapshotItem, ...]
+    all_edges: tuple[DirectoryEdge, ...]
+    generated_at: str
+    cached_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _TelemetrySnapshot:
+    response: TelemetrySummaryResponse
+    cached_at: int
+
+
+class SnapshotCache:
+    """Thread-safe short-TTL snapshot cache for directory and telemetry summary reads."""
+
+    def __init__(self, *, ttl_seconds: float = 8.0) -> None:
+        self._lock = Lock()
+        self._ttl_seconds = ttl_seconds
+        self._directory: _DirectorySnapshot | None = None
+        self._telemetry: _TelemetrySnapshot | None = None
+
+    def get_directory(self, now: int) -> _DirectorySnapshot | None:
+        if self._ttl_seconds <= 0:
+            return None
+        with self._lock:
+            snap = self._directory
+            if snap is None:
+                return None
+            age = now - snap.cached_at
+            if 0 <= age < self._ttl_seconds:
+                return snap
+            self._directory = None
+            return None
+
+    def set_directory(
+        self,
+        items: tuple[_DirectorySnapshotItem, ...],
+        all_edges: tuple[DirectoryEdge, ...],
+        generated_at: str,
+        now: int,
+    ) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        with self._lock:
+            self._directory = _DirectorySnapshot(
+                items=items,
+                all_edges=all_edges,
+                generated_at=generated_at,
+                cached_at=now,
+            )
+
+    def get_telemetry(self, now: int) -> TelemetrySummaryResponse | None:
+        if self._ttl_seconds <= 0:
+            return None
+        with self._lock:
+            snap = self._telemetry
+            if snap is None:
+                return None
+            age = now - snap.cached_at
+            if 0 <= age < self._ttl_seconds:
+                return snap.response
+            self._telemetry = None
+            return None
+
+    def set_telemetry(self, response: TelemetrySummaryResponse, now: int) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        with self._lock:
+            self._telemetry = _TelemetrySnapshot(response=response, cached_at=now)
+
+    def invalidate_directory(self) -> None:
+        with self._lock:
+            self._directory = None
+
+    def invalidate_telemetry(self) -> None:
+        with self._lock:
+            self._telemetry = None
+
+    def invalidate_all(self) -> None:
+        with self._lock:
+            self._directory = None
+            self._telemetry = None
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnershipEntry:
+    api_base_url: str
+    server_sig_public_key: bytes
+    verified_at: int
+
+
+class OwnershipVerificationCache:
+    """Thread-safe LRU-bounded cache for verified domain ownership callbacks."""
+
+    def __init__(self, *, ttl_seconds: int = 12 * 3600, max_keys: int = 16_384) -> None:
+        self._lock = Lock()
+        self._ttl_seconds = ttl_seconds
+        self._max_keys = max_keys
+        self._entries: OrderedDict[str, _OwnershipEntry] = OrderedDict()
+
+    def is_fresh(
+        self,
+        domain: str,
+        api_base_url: str,
+        server_sig_public_key: bytes,
+        now: int,
+    ) -> bool:
+        if self._ttl_seconds <= 0:
+            return False
+        with self._lock:
+            entry = self._entries.get(domain)
+            if entry is None:
+                return False
+            if entry.api_base_url != api_base_url:
+                return False
+            if not hmac.compare_digest(entry.server_sig_public_key, server_sig_public_key):
+                return False
+            age = now - entry.verified_at
+            if 0 <= age < self._ttl_seconds:
+                self._entries.move_to_end(domain)
+                return True
+            self._entries.pop(domain, None)
+            return False
+
+    def set(
+        self,
+        domain: str,
+        api_base_url: str,
+        server_sig_public_key: bytes,
+        now: int,
+    ) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        with self._lock:
+            if domain in self._entries:
+                self._entries.move_to_end(domain)
+            elif len(self._entries) >= self._max_keys:
+                self._entries.popitem(last=False)
+            self._entries[domain] = _OwnershipEntry(
+                api_base_url=api_base_url,
+                server_sig_public_key=bytes(server_sig_public_key),
+                verified_at=now,
+            )
+
+    def invalidate(self, domain: str) -> None:
+        with self._lock:
+            self._entries.pop(domain, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+def prune_expired_records(
+    session_factory: sessionmaker[Session],
+    *,
+    now: int,
+) -> dict[str, int]:
+    """Delete expired active listings, replay nonces, stale telemetry, and old abuse reports.
+
+    Delisted ``DirectoryListing`` tombstones are intentionally preserved so operator
+    delist bans cannot be bypassed by waiting out a card's 24h TTL.
+    """
+    telemetry_cutoff = now - _TELEMETRY_WINDOW_SECONDS
+    abuse_cutoff = now - _ABUSE_REPORT_RETENTION_SECONDS
+    with session_factory() as session:
+        listings_res = session.execute(
+            delete(DirectoryListing).where(
+                DirectoryListing.status == "active",
+                DirectoryListing.expires_at <= now,
+            )
+        )
+        nonces_res = session.execute(
+            delete(UnlistReplayNonce).where(UnlistReplayNonce.expires_at <= now)
+        )
+        telemetry_res = session.execute(
+            delete(TelemetryReport).where(TelemetryReport.reported_at < telemetry_cutoff)
+        )
+        abuse_res = session.execute(
+            delete(AbuseReport).where(AbuseReport.created_at < abuse_cutoff)
+        )
+        session.commit()
+    return {
+        "listings": int(listings_res.rowcount or 0),
+        "nonces": int(nonces_res.rowcount or 0),
+        "telemetry": int(telemetry_res.rowcount or 0),
+        "abuse_reports": int(abuse_res.rowcount or 0),
+    }
 
 
 def _create_db_engine(database_url: str) -> Engine:
     is_sqlite = database_url.startswith("sqlite")
-    connect_args = {"check_same_thread": False} if is_sqlite else {}
-    engine = create_engine(database_url, connect_args=connect_args, pool_pre_ping=not is_sqlite)
     if is_sqlite:
+        engine = create_engine(
+            database_url,
+            connect_args={"check_same_thread": False},
+        )
 
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_conn: Any, _record: Any) -> None:
@@ -102,7 +316,14 @@ def _create_db_engine(database_url: str) -> Engine:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
-    return engine
+        return engine
+
+    return create_engine(
+        database_url,
+        pool_size=15,
+        max_overflow=20,
+        pool_pre_ping=True,
+    )
 
 
 def _room_theme(room: dict[str, Any]) -> str:
@@ -125,18 +346,55 @@ def _room_open_seats(room: dict[str, Any]) -> int:
     return 0
 
 
-def _compute_mutual_edges(listings: list[DirectoryListing]) -> list[DirectoryEdge]:
+def _compute_mutual_edges(listings: Sequence[_PortalNode]) -> list[DirectoryEdge]:
+    """Compute sorted mutual portal edges in O(N * degree + |E| log |E|) time."""
     portal_map: dict[str, set[str]] = {
         listing.domain: set(listing.linked_portals_json or ()) for listing in listings
     }
-    edges: list[DirectoryEdge] = []
-    domains = sorted(portal_map.keys())
-    for idx, src in enumerate(domains):
-        src_peers = portal_map[src]
-        for dst in domains[idx + 1 :]:
-            if dst in src_peers and src in portal_map[dst]:
-                edges.append(DirectoryEdge(source=src, target=dst))
-    return edges
+    edges: list[tuple[str, str]] = []
+    for src, src_peers in portal_map.items():
+        for dst in src_peers:
+            if dst > src:
+                dst_peers = portal_map.get(dst)
+                if dst_peers is not None and src in dst_peers:
+                    edges.append((src, dst))
+    edges.sort()
+    return [DirectoryEdge(source=src, target=dst) for src, dst in edges]
+
+
+def _aggregate_feature_flags_sql(session: Session, cutoff: int) -> dict[str, int]:
+    """Aggregate feature flag counts via dialect-native SQL GROUP BY."""
+    dialect_name = session.bind.dialect.name if session.bind is not None else ""
+    if dialect_name == "postgresql":
+        stmt = text(
+            "SELECT flag, COUNT(*) AS cnt "
+            "FROM telemetry_reports, json_array_elements_text("
+            "CASE WHEN json_typeof(feature_flags_json) = 'array' "
+            "THEN feature_flags_json ELSE '[]'::json END"
+            ") AS flag "
+            "WHERE reported_at >= :cutoff "
+            "AND flag != '' "
+            "GROUP BY flag"
+        )
+    elif dialect_name == "sqlite":
+        stmt = text(
+            "SELECT j.value AS flag, COUNT(*) AS cnt "
+            "FROM telemetry_reports, json_each(telemetry_reports.feature_flags_json) AS j "
+            "WHERE telemetry_reports.reported_at >= :cutoff "
+            "AND json_type(telemetry_reports.feature_flags_json) = 'array' "
+            "AND j.type = 'text' "
+            "AND j.value != '' "
+            "GROUP BY j.value"
+        )
+    else:
+        stmt = text(
+            "SELECT j.value AS flag, COUNT(*) AS cnt "
+            "FROM telemetry_reports, json_each(telemetry_reports.feature_flags_json) AS j "
+            "WHERE telemetry_reports.reported_at >= :cutoff "
+            "GROUP BY j.value"
+        )
+    rows = session.execute(stmt, {"cutoff": cutoff}).all()
+    return {str(flag): int(count) for flag, count in sorted(rows, key=lambda r: str(r[0]))}
 
 
 def create_app(
@@ -152,6 +410,8 @@ def create_app(
     )
     clock = now_fn if now_fn is not None else (lambda: int(time.time()))
     rate_limiter = SlidingWindowRateLimiter()
+    snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
+    ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -164,18 +424,41 @@ def create_app(
         app.state.settings = cfg
         app.state.http_client = callback_client
         app.state.rate_limiter = rate_limiter
+        app.state.snapshot_cache = snapshot_cache
+        app.state.ownership_cache = ownership_cache
+
+        async def _reaper_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(cfg.NEXUS_REAPER_INTERVAL_SECONDS)
+                    pruned = await asyncio.to_thread(
+                        prune_expired_records, session_factory, now=int(clock())
+                    )
+                    if pruned["listings"] or pruned["telemetry"]:
+                        snapshot_cache.invalidate_all()
+                    if any(pruned.values()):
+                        logger.info("Reaper pruned expired records: %s", pruned)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Reaper iteration failed: %s", type(exc).__name__)
+
+        reaper_task = asyncio.create_task(_reaper_loop())
         try:
             yield
         finally:
+            reaper_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await reaper_task
             engine.dispose()
 
     app = FastAPI(
         title=cfg.NEXUS_TITLE,
         version=__version__,
         lifespan=lifespan,
-        docs_url="/api/docs",
-        openapi_url="/api/openapi.json",
-        redoc_url=None,
+        docs_url="/api/docs" if cfg.debug else None,
+        redoc_url="/api/redoc" if cfg.debug else None,
+        openapi_url="/api/openapi.json" if cfg.debug else None,
     )
 
     @app.middleware("http")
@@ -186,15 +469,29 @@ def create_app(
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
         content_type = response.headers.get("content-type", "")
-        if "text/html" in content_type and request.url.path == "/":
+        path = request.url.path
+        if "text/html" in content_type and path == "/":
             response.headers["Content-Security-Policy"] = _HTML_CSP
+        elif (path.startswith("/api/") or path == "/healthz") and not (
+            cfg.debug and "text/html" in content_type and path in ("/api/docs", "/api/redoc")
+        ):
+            response.headers.setdefault("Content-Security-Policy", _API_CSP)
         return response
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
+    def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
+        client_key = extract_client_key(
+            request,
+            trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
+        )
+        rate_limiter.check(f"{bucket}:{client_key}", limit=limit, window_seconds=60.0)
+
     def _require_admin(
+        request: Request,
         authorization: str | None = Header(default=None),
     ) -> None:
+        _check_rate_limit(request, "admin", cfg.NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE)
         expected = cfg.NEXUS_ADMIN_TOKEN.strip()
         if not expected:
             raise HTTPException(
@@ -217,12 +514,6 @@ def create_app(
 
     def _session_factory(request: Request) -> sessionmaker[Session]:
         return request.app.state.session_factory
-
-    def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
-        client_key = extract_client_key(
-            request, trust_proxy_headers=cfg.NEXUS_TRUST_PROXY_HEADERS
-        )
-        rate_limiter.check(f"{bucket}:{client_key}", limit=limit, window_seconds=60.0)
 
     # ------------------------------------------------------------------
     # Public Health & Web Directory UI
@@ -316,86 +607,95 @@ def create_app(
 
         await asyncio.to_thread(_check_preconditions)
 
-        # SSRF-hardened domain ownership callback to /api/v1/info
-        info_url = f"{verified.api_base_url}/api/v1/info"
-        try:
-            resp = await callback_client.get(
-                info_url,
-                headers={"Accept": "application/json"},
-                allowlist=cfg.allowlist_tuple,
-                timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
-                max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
-            )
-        except NexusTransportError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"ownership_callback_failed: {exc}",
-            ) from exc
+        # Skip callback if domain ownership was verified within the last 12h with
+        # identical (domain, api_base_url, server_sig_public_key).
+        callback_verified = ownership_cache.is_fresh(
+            verified.domain,
+            verified.api_base_url,
+            verified.server_sig_public_key,
+            now,
+        )
+        if not callback_verified:
+            # SSRF-hardened domain ownership callback to /api/v1/info
+            info_url = f"{verified.api_base_url}/api/v1/info"
+            try:
+                resp = await callback_client.get(
+                    info_url,
+                    headers={"Accept": "application/json"},
+                    allowlist=cfg.allowlist_tuple,
+                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+                )
+            except NexusTransportError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"ownership_callback_failed: {exc}",
+                ) from exc
 
-        if resp.status_code != 200:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"ownership_callback_http_{resp.status_code}",
-            )
+            if resp.status_code != 200:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"ownership_callback_http_{resp.status_code}",
+                )
 
-        try:
-            info = json.loads(resp.content.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="ownership_callback_invalid_json",
-            ) from exc
+            try:
+                info = json.loads(resp.content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="ownership_callback_invalid_json",
+                ) from exc
 
-        if not isinstance(info, dict):
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="ownership_callback_invalid_json",
-            )
+            if not isinstance(info, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="ownership_callback_invalid_json",
+                )
 
-        if info.get("federation_enabled") is not True:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="federation_disabled_on_origin",
-            )
+            if info.get("federation_enabled") is not True:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="federation_disabled_on_origin",
+                )
 
-        raw_home_domain = info.get("home_domain")
-        if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="origin_missing_home_domain",
-            )
-        try:
-            origin_home_domain = normalize_card_domain(raw_home_domain)
-        except CardVerificationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="origin_invalid_home_domain",
-            ) from exc
+            raw_home_domain = info.get("home_domain")
+            if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="origin_missing_home_domain",
+                )
+            try:
+                origin_home_domain = normalize_card_domain(raw_home_domain)
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="origin_invalid_home_domain",
+                ) from exc
 
-        card_host_only = verified.domain.split(":", 1)[0]
-        if origin_home_domain != verified.domain and origin_home_domain != card_host_only:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="origin_home_domain_mismatch",
-            )
+            card_host_only = verified.domain.split(":", 1)[0]
+            if origin_home_domain != verified.domain and origin_home_domain != card_host_only:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="origin_home_domain_mismatch",
+                )
 
-        try:
-            origin_pub_bytes = decode_b64_exact(
-                info.get("server_sig_public_key"),
-                HYBRID_SIG_PUB_LEN,
-                "origin.server_sig_public_key",
-            )
-        except CardVerificationError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="origin_invalid_sig_public_key",
-            ) from exc
+            try:
+                origin_pub_bytes = decode_b64_exact(
+                    info.get("server_sig_public_key"),
+                    HYBRID_SIG_PUB_LEN,
+                    "origin.server_sig_public_key",
+                )
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="origin_invalid_sig_public_key",
+                ) from exc
 
-        if not hmac.compare_digest(origin_pub_bytes, verified.server_sig_public_key):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="origin_sig_public_key_mismatch",
-            )
+            if not hmac.compare_digest(origin_pub_bytes, verified.server_sig_public_key):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="origin_sig_public_key_mismatch",
+                )
 
         contact_stored = False
         encrypted_contact: tuple[bytes, bytes] | None = None
@@ -505,6 +805,14 @@ def create_app(
                 return stored
 
         contact_stored = await asyncio.to_thread(_upsert_listing)
+        if not callback_verified:
+            ownership_cache.set(
+                verified.domain,
+                verified.api_base_url,
+                verified.server_sig_public_key,
+                now,
+            )
+        snapshot_cache.invalidate_all()
         return CheckinResponse(
             domain=verified.domain,
             expires_at=format_utc_iso(verified.expires_at),
@@ -617,6 +925,8 @@ def create_app(
                 session.commit()
 
         await asyncio.to_thread(_commit_unlist)
+        ownership_cache.invalidate(norm_domain)
+        snapshot_cache.invalidate_all()
         return UnlistResponse(domain=norm_domain)
 
     # ------------------------------------------------------------------
@@ -633,62 +943,88 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> DirectoryResponse:
+        _check_rate_limit(request, "directory", cfg.NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE)
         now = int(clock())
-        sf = _session_factory(request)
-        with sf() as session:
-            rows = list(
-                session.scalars(
-                    select(DirectoryListing)
-                    .where(
-                        DirectoryListing.status == "active",
-                        DirectoryListing.expires_at > now,
+        snap = snapshot_cache.get_directory(now)
+        if snap is None:
+            sf = _session_factory(request)
+            with sf() as session:
+                rows = list(
+                    session.scalars(
+                        select(DirectoryListing)
+                        .where(
+                            DirectoryListing.status == "active",
+                            DirectoryListing.expires_at > now,
+                        )
+                        .order_by(DirectoryListing.domain.asc())
                     )
-                    .order_by(DirectoryListing.domain.asc())
                 )
+            items = tuple(
+                _DirectorySnapshotItem(
+                    domain=row.domain,
+                    tags_lower=frozenset(t.lower() for t in (row.tags_json or ())),
+                    listed_rooms_json=tuple(row.listed_rooms_json or ()),
+                    linked_portals_json=tuple(row.linked_portals_json or ()),
+                    card_envelope_json=row.card_envelope_json,
+                    search_haystack=" ".join(
+                        [
+                            row.domain,
+                            row.community_name,
+                            row.description,
+                            " ".join(row.tags_json or ()),
+                        ]
+                    ).lower(),
+                    expires_at=row.expires_at,
+                )
+                for row in rows
             )
+            all_edges = tuple(_compute_mutual_edges(items))
+            generated_at = format_utc_iso(now)
+            snapshot_cache.set_directory(items, all_edges, generated_at, now)
+        else:
+            items = snap.items
+            all_edges = snap.all_edges
+            generated_at = snap.generated_at
 
         q_norm = q.strip().lower() if q else ""
         tag_norm = tag.strip().lower() if tag else ""
         theme_norm = theme.strip().lower() if theme else ""
+        has_filters = bool(q_norm or tag_norm or theme_norm or min_open_seats is not None)
 
-        filtered: list[DirectoryListing] = []
-        for row in rows:
-            if q_norm:
-                haystack = " ".join(
-                    [
-                        row.domain,
-                        row.community_name,
-                        row.description,
-                        " ".join(row.tags_json or ()),
-                    ]
-                ).lower()
-                if q_norm not in haystack:
+        if not has_filters:
+            filtered = items
+            edges = list(all_edges)
+        else:
+            filtered_list: list[_DirectorySnapshotItem] = []
+            for item in items:
+                if q_norm and q_norm not in item.search_haystack:
                     continue
-            if tag_norm and tag_norm not in [t.lower() for t in (row.tags_json or ())]:
-                continue
-            rooms = row.listed_rooms_json or []
-            if theme_norm and not any(
-                theme_norm == _room_theme(r) or theme_norm in _room_theme(r)
-                for r in rooms
-                if isinstance(r, dict)
-            ):
-                continue
-            if min_open_seats is not None and not any(
-                _room_open_seats(r) >= min_open_seats for r in rooms if isinstance(r, dict)
-            ):
-                continue
-            filtered.append(row)
+                if tag_norm and tag_norm not in item.tags_lower:
+                    continue
+                rooms = item.listed_rooms_json
+                if theme_norm and not any(
+                    theme_norm == _room_theme(r) or theme_norm in _room_theme(r)
+                    for r in rooms
+                    if isinstance(r, dict)
+                ):
+                    continue
+                if min_open_seats is not None and not any(
+                    _room_open_seats(r) >= min_open_seats for r in rooms if isinstance(r, dict)
+                ):
+                    continue
+                filtered_list.append(item)
+            filtered = tuple(filtered_list)
+            edges = _compute_mutual_edges(filtered)
 
         total = len(filtered)
         page = filtered[offset : offset + limit]
         # Only return verified PQ-signed envelopes; zero private fields ever appear here.
-        cards = [row.card_envelope_json for row in page]
-        edges = _compute_mutual_edges(filtered)
+        cards = [item.card_envelope_json for item in page]
         return DirectoryResponse(
             cards=cards,
             edges=edges,
             total=total,
-            generated_at=format_utc_iso(now),
+            generated_at=generated_at,
         )
 
     # ------------------------------------------------------------------
@@ -735,6 +1071,7 @@ def create_app(
                 existing.feature_flags_json = list(body.feature_flags)
                 existing.reported_at = now
             session.commit()
+        snapshot_cache.invalidate_telemetry()
         return TelemetryAckResponse(reported_at=now)
 
     @app.get(
@@ -743,15 +1080,23 @@ def create_app(
         tags=["telemetry"],
     )
     def telemetry_summary(request: Request) -> TelemetrySummaryResponse:
+        _check_rate_limit(
+            request, "telemetry_summary", cfg.NEXUS_RATE_LIMIT_TELEMETRY_SUMMARY_PER_MINUTE
+        )
         now = int(clock())
+        cached = snapshot_cache.get_telemetry(now)
+        if cached is not None:
+            return cached
+
         cutoff = now - _TELEMETRY_WINDOW_SECONDS
         sf = _session_factory(request)
         with sf() as session:
-            reports = list(
-                session.scalars(
-                    select(TelemetryReport).where(TelemetryReport.reported_at >= cutoff)
-                )
-            )
+            total_installs_raw, total_rooms_raw = session.execute(
+                select(
+                    func.count(TelemetryReport.id),
+                    func.coalesce(func.sum(TelemetryReport.active_campfire_rooms), 0),
+                ).where(TelemetryReport.reported_at >= cutoff)
+            ).one()
             active_listed = int(
                 session.scalar(
                     select(func.count(DirectoryListing.id)).where(
@@ -761,43 +1106,49 @@ def create_app(
                 )
                 or 0
             )
+            version_rows = session.execute(
+                select(TelemetryReport.server_version, func.count(TelemetryReport.id))
+                .where(TelemetryReport.reported_at >= cutoff)
+                .group_by(TelemetryReport.server_version)
+            ).all()
+            os_rows = session.execute(
+                select(TelemetryReport.os_name, func.count(TelemetryReport.id))
+                .where(TelemetryReport.reported_at >= cutoff)
+                .group_by(TelemetryReport.os_name)
+            ).all()
+            arch_rows = session.execute(
+                select(TelemetryReport.arch, func.count(TelemetryReport.id))
+                .where(TelemetryReport.reported_at >= cutoff)
+                .group_by(TelemetryReport.arch)
+            ).all()
+            bucket_rows = session.execute(
+                select(TelemetryReport.occupancy_bucket, func.count(TelemetryReport.id))
+                .where(TelemetryReport.reported_at >= cutoff)
+                .group_by(TelemetryReport.occupancy_bucket)
+            ).all()
+            flags = _aggregate_feature_flags_sql(session, cutoff)
 
-        versions: Counter[str] = Counter()
-        os_names: Counter[str] = Counter()
-        archs: Counter[str] = Counter()
         buckets: dict[str, int] = {b: 0 for b in _OCCUPANCY_BUCKETS}
-        flags: Counter[str] = Counter()
-        total_rooms = 0
+        for bucket_name, count in bucket_rows:
+            if bucket_name in buckets:
+                buckets[bucket_name] = int(count)
 
-        for report in reports:
-            versions[report.server_version] += 1
-            os_names[report.os_name] += 1
-            archs[report.arch] += 1
-            total_rooms += report.active_campfire_rooms
-            if report.occupancy_bucket in buckets:
-                buckets[report.occupancy_bucket] += 1
-            raw_flags = report.feature_flags_json or []
-            if isinstance(raw_flags, list):
-                for flag_name in raw_flags:
-                    if isinstance(flag_name, str) and flag_name:
-                        flags[flag_name] += 1
-            elif isinstance(raw_flags, dict):
-                for flag_name, enabled in raw_flags.items():
-                    if enabled is True and isinstance(flag_name, str) and flag_name:
-                        flags[flag_name] += 1
-
-        return TelemetrySummaryResponse(
-            total_reporting_installs=len(reports),
+        response = TelemetrySummaryResponse(
+            total_reporting_installs=int(total_installs_raw or 0),
             active_listed_servers=active_listed,
-            total_active_campfire_rooms=total_rooms,
-            server_versions=dict(sorted(versions.items())),
-            os_names=dict(sorted(os_names.items())),
-            architectures=dict(sorted(archs.items())),
+            total_active_campfire_rooms=int(total_rooms_raw or 0),
+            server_versions={
+                str(v): int(c) for v, c in sorted(version_rows, key=lambda r: str(r[0]))
+            },
+            os_names={str(v): int(c) for v, c in sorted(os_rows, key=lambda r: str(r[0]))},
+            architectures={str(v): int(c) for v, c in sorted(arch_rows, key=lambda r: str(r[0]))},
             occupancy_buckets=buckets,
-            feature_flags=dict(sorted(flags.items())),
+            feature_flags=flags,
             window_seconds=_TELEMETRY_WINDOW_SECONDS,
             generated_at=now,
         )
+        snapshot_cache.set_telemetry(response, now)
+        return response
 
     # ------------------------------------------------------------------
     # Public Abuse Reporting
@@ -911,6 +1262,8 @@ def create_app(
             listing.updated_at = now
             session.commit()
             reason = listing.delist_reason
+        ownership_cache.invalidate(norm_domain)
+        snapshot_cache.invalidate_all()
         return AdminListingStatusResponse(
             domain=norm_domain,
             status="delisted",
@@ -951,6 +1304,8 @@ def create_app(
             listing.delist_reason = None
             listing.updated_at = now
             session.commit()
+        ownership_cache.invalidate(norm_domain)
+        snapshot_cache.invalidate_all()
         return AdminListingStatusResponse(
             domain=norm_domain,
             status="active",

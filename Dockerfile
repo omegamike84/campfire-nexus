@@ -25,4 +25,4 @@ USER nexus
 
 EXPOSE 8080
 
-CMD ["sh", "-c", "exec uvicorn campfire_nexus.app:app --host 0.0.0.0 --port 8080 --workers 1 --timeout-graceful-shutdown 10 --timeout-keep-alive 30 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+CMD ["sh", "-c", "if [ \"${NEXUS_AUTO_MIGRATE:-true}\" = \"true\" ]; then alembic upgrade head; fi && exec uvicorn campfire_nexus.app:app --host 0.0.0.0 --port 8080 --workers 1 --timeout-graceful-shutdown 10 --timeout-keep-alive 30 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

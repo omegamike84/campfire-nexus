@@ -74,16 +74,56 @@ class SlidingWindowRateLimiter:
             hits.append(now)
 
 
-def extract_client_key(request: Request, *, trust_proxy_headers: bool = False) -> str:
-    """Return a bounded client identifier for rate limiting without storing IPs."""
-    if trust_proxy_headers:
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            candidate = xff.split(",")[0].strip()
-            try:
-                return str(ipaddress.ip_address(candidate))
-            except ValueError:
-                pass
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_ip(raw: str) -> IPAddress | None:
+    try:
+        ip = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_trusted_proxy(ip: IPAddress, trusted_networks: tuple[IPNetwork, ...]) -> bool:
+    return any(ip.version == net.version and ip in net for net in trusted_networks)
+
+
+def extract_client_key(
+    request: Request,
+    *,
+    trusted_proxy_cidrs: tuple[IPNetwork, ...] = (),
+    trust_proxy_headers: bool = False,
+) -> str:
+    """Return a bounded client identifier for rate limiting without storing IPs.
+
+    ``X-Forwarded-For`` is ignored unless ``request.client.host`` falls inside an
+    explicitly configured ``trusted_proxy_cidrs`` entry. When trusted, walks hops
+    from right to left and returns the first (rightmost) non-trusted-proxy IP so
+    client-supplied leftmost entries cannot spoof rate-limit buckets.
+    """
+    del trust_proxy_headers  # Legacy flag; explicit trusted_proxy_cidrs is required.
+    peer_raw = request.client.host if (request.client and request.client.host) else ""
+    if not peer_raw:
+        return "unknown"
+    peer_ip = _parse_ip(peer_raw)
+    if peer_ip is None:
+        return peer_raw
+    if trusted_proxy_cidrs and _is_trusted_proxy(peer_ip, trusted_proxy_cidrs):
+        xff_values = request.headers.getlist("x-forwarded-for")
+        if xff_values:
+            raw_hops = ",".join(xff_values).split(",")
+            for hop in reversed(raw_hops):
+                candidate = hop.strip()
+                if not candidate:
+                    continue
+                hop_ip = _parse_ip(candidate)
+                if hop_ip is None:
+                    # Malformed hop stops rightward trust walk; fall back to peer IP.
+                    return str(peer_ip)
+                if not _is_trusted_proxy(hop_ip, trusted_proxy_cidrs):
+                    return str(hop_ip)
+    return str(peer_ip)

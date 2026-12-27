@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 _WEAK_SECRET_MARKERS = frozenset(
     {
@@ -37,6 +40,23 @@ def parse_allowlist(raw: str | tuple[str, ...] | list[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
+def parse_trusted_proxy_cidrs(raw: str | tuple[str, ...] | list[str]) -> tuple[IPNetwork, ...]:
+    """Parse comma-separated or sequence IPv4/IPv6 CIDR entries for trusted proxies."""
+    items = raw.split(",") if isinstance(raw, str) else raw
+    result: list[IPNetwork] = []
+    seen: set[str] = set()
+    for item in items:
+        norm = str(item).strip()
+        if not norm:
+            continue
+        network = ipaddress.ip_network(norm, strict=False)
+        key = str(network)
+        if key not in seen:
+            seen.add(key)
+            result.append(network)
+    return tuple(result)
+
+
 class NexusSettings(BaseSettings):
     """Environment-driven settings for Campfire Nexus."""
 
@@ -48,6 +68,10 @@ class NexusSettings(BaseSettings):
     )
 
     NEXUS_ENVIRONMENT: Literal["development", "production", "test"] = "development"
+    debug: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("NEXUS_DEBUG", "debug"),
+    )
     NEXUS_DATABASE_URL: str = "sqlite:///./campfire_nexus.db"
     NEXUS_SECRET_KEY: str = ""
     NEXUS_ADMIN_TOKEN: str = ""
@@ -57,11 +81,18 @@ class NexusSettings(BaseSettings):
     NEXUS_CALLBACK_TIMEOUT_SECONDS: float = Field(default=8.0, ge=0.5, le=10.0)
     NEXUS_CALLBACK_MAX_BYTES: int = Field(default=512 * 1024, ge=1024, le=512 * 1024)
     NEXUS_TRUST_PROXY_HEADERS: bool = False
+    NEXUS_TRUSTED_PROXY_CIDRS: str = ""
     NEXUS_AUTO_CREATE_TABLES: bool = False
     NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE: int = Field(default=30, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_TELEMETRY_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE: int = Field(default=120, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_TELEMETRY_SUMMARY_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_REPORT_PER_MINUTE: int = Field(default=15, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_UNLIST_PER_MINUTE: int = Field(default=20, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE: int = Field(default=5, ge=0, le=10_000)
+    NEXUS_SNAPSHOT_CACHE_TTL_SECONDS: float = Field(default=8.0, ge=0.0, le=60.0)
+    NEXUS_OWNERSHIP_CACHE_TTL_SECONDS: int = Field(default=12 * 3600, ge=0, le=86400)
+    NEXUS_REAPER_INTERVAL_SECONDS: float = Field(default=300.0, ge=1.0, le=3600.0)
     NEXUS_TITLE: str = "Campfire Nexus"
 
     @field_validator("NEXUS_DATABASE_URL")
@@ -71,6 +102,13 @@ class NexusSettings(BaseSettings):
         if not cleaned:
             raise ValueError("NEXUS_DATABASE_URL must not be empty")
         return cleaned
+
+    @field_validator("NEXUS_TRUSTED_PROXY_CIDRS")
+    @classmethod
+    def _validate_trusted_proxy_cidrs(cls, value: str) -> str:
+        # Fail fast at startup on malformed CIDR entries.
+        parse_trusted_proxy_cidrs(value)
+        return value.strip()
 
     @model_validator(mode="after")
     def _validate_production_guardrails(self) -> NexusSettings:
@@ -96,3 +134,7 @@ class NexusSettings(BaseSettings):
     @property
     def allowlist_tuple(self) -> tuple[str, ...]:
         return parse_allowlist(self.NEXUS_ALLOWLIST)
+
+    @property
+    def trusted_proxy_cidrs_tuple(self) -> tuple[IPNetwork, ...]:
+        return parse_trusted_proxy_cidrs(self.NEXUS_TRUSTED_PROXY_CIDRS)
