@@ -48,7 +48,11 @@ from campfire_nexus.pqc import (
     verify_server_card_envelope,
     verify_unlist_proof,
 )
-from campfire_nexus.rate_limit import SlidingWindowRateLimiter, extract_client_key
+from campfire_nexus.rate_limit import (
+    DAILY_WINDOW_SECONDS,
+    SlidingWindowRateLimiter,
+    extract_client_key,
+)
 from campfire_nexus.schemas import (
     AbuseReportRequest,
     AbuseReportResponse,
@@ -410,6 +414,9 @@ def create_app(
     )
     clock = now_fn if now_fn is not None else (lambda: int(time.time()))
     rate_limiter = SlidingWindowRateLimiter()
+    daily_rate_limiter = SlidingWindowRateLimiter(
+        now_fn=(lambda: float(clock())) if now_fn is not None else None
+    )
     snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
     ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
 
@@ -424,6 +431,7 @@ def create_app(
         app.state.settings = cfg
         app.state.http_client = callback_client
         app.state.rate_limiter = rate_limiter
+        app.state.daily_rate_limiter = daily_rate_limiter
         app.state.snapshot_cache = snapshot_cache
         app.state.ownership_cache = ownership_cache
 
@@ -486,6 +494,32 @@ def create_app(
             trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
         )
         rate_limiter.check(f"{bucket}:{client_key}", limit=limit, window_seconds=60.0)
+
+    def _check_daily_quota(request: Request, bucket: str, limit: int) -> None:
+        client_key = extract_client_key(
+            request,
+            trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
+        )
+        daily_rate_limiter.check(
+            f"{bucket}_daily:{client_key}",
+            limit=limit,
+            window_seconds=DAILY_WINDOW_SECONDS,
+            detail="daily_quota_exceeded",
+        )
+
+    def _require_active_listing(session: Session, norm_domain: str, now: int) -> None:
+        listing_id = session.scalar(
+            select(DirectoryListing.id).where(
+                DirectoryListing.domain == norm_domain,
+                DirectoryListing.status == "active",
+                DirectoryListing.expires_at > now,
+            )
+        )
+        if listing_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="listing_not_found",
+            )
 
     def _require_admin(
         request: Request,
@@ -940,7 +974,7 @@ def create_app(
         tag: str | None = Query(default=None, max_length=32),
         theme: str | None = Query(default=None, max_length=64),
         min_open_seats: int | None = Query(default=None, ge=0, le=1024),
-        limit: int = Query(default=100, ge=1, le=200),
+        limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> DirectoryResponse:
         _check_rate_limit(request, "directory", cfg.NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE)
@@ -1024,6 +1058,8 @@ def create_app(
             cards=cards,
             edges=edges,
             total=total,
+            limit=limit,
+            offset=offset,
             generated_at=generated_at,
         )
 
@@ -1039,11 +1075,24 @@ def create_app(
     def submit_telemetry(
         body: TelemetryPayload,
         request: Request,
+        x_campfire_domain: str | None = Header(default=None, alias="X-Campfire-Domain"),
     ) -> TelemetryAckResponse:
         _check_rate_limit(request, "telemetry", cfg.NEXUS_RATE_LIMIT_TELEMETRY_PER_MINUTE)
+        _check_daily_quota(request, "telemetry", cfg.telemetry_daily_quota_per_ip)
         now = int(clock())
+        norm_domain: str | None = None
+        if x_campfire_domain is not None:
+            try:
+                norm_domain = normalize_card_domain(x_campfire_domain)
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"invalid_domain: {exc}",
+                ) from exc
         sf = _session_factory(request)
         with sf() as session:
+            if norm_domain is not None:
+                _require_active_listing(session, norm_domain, now)
             existing = session.scalar(
                 select(TelemetryReport).where(
                     TelemetryReport.install_hash == body.install_hash
@@ -1165,6 +1214,7 @@ def create_app(
         request: Request,
     ) -> AbuseReportResponse:
         _check_rate_limit(request, "report", cfg.NEXUS_RATE_LIMIT_REPORT_PER_MINUTE)
+        _check_daily_quota(request, "report", cfg.reports_daily_quota_per_ip)
         now = int(clock())
         try:
             norm_domain = normalize_card_domain(body.domain)
@@ -1176,6 +1226,7 @@ def create_app(
 
         sf = _session_factory(request)
         with sf() as session:
+            _require_active_listing(session, norm_domain, now)
             report = AbuseReport(
                 domain=norm_domain,
                 reason=body.reason.strip(),

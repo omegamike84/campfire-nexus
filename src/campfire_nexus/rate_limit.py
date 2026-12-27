@@ -6,26 +6,34 @@ import ipaddress
 import math
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from threading import Lock
 
 from fastapi import HTTPException, Request, status
 
 _EVICT_MIN_INTERVAL_SECONDS = 5.0
+DAILY_WINDOW_SECONDS = 86_400.0
 
 
 class SlidingWindowRateLimiter:
     """Thread-safe in-memory sliding-window rate limiter with LRU eviction."""
 
-    def __init__(self, *, max_keys: int = 16_384) -> None:
+    def __init__(
+        self,
+        *,
+        max_keys: int = 16_384,
+        now_fn: Callable[[], float] | None = None,
+    ) -> None:
         self._lock = Lock()
         self._buckets: OrderedDict[str, tuple[deque[float], float]] = OrderedDict()
         self._max_keys = max_keys
-        self._last_evict_monotonic: float = 0.0
+        self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.monotonic
+        self._last_evict_time: float | None = None
 
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
-            self._last_evict_monotonic = 0.0
+            self._last_evict_time = None
 
     def _evict_stale(self, now: float) -> None:
         stale_keys = [
@@ -38,20 +46,27 @@ class SlidingWindowRateLimiter:
         while len(self._buckets) >= self._max_keys:
             self._buckets.popitem(last=False)
 
-    def check(self, key: str, *, limit: int, window_seconds: float) -> None:
+    def check(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+        detail: str = "rate_limit_exceeded",
+    ) -> None:
         if limit <= 0 or window_seconds <= 0:
             return
-        now = time.monotonic()
+        now = float(self._now_fn())
         cutoff = now - window_seconds
         with self._lock:
             entry = self._buckets.get(key)
             if entry is None:
                 if len(self._buckets) >= self._max_keys:
                     if (
-                        self._last_evict_monotonic == 0.0
-                        or (now - self._last_evict_monotonic) >= _EVICT_MIN_INTERVAL_SECONDS
+                        self._last_evict_time is None
+                        or (now - self._last_evict_time) >= _EVICT_MIN_INTERVAL_SECONDS
                     ):
-                        self._last_evict_monotonic = now
+                        self._last_evict_time = now
                         self._evict_stale(now)
                     else:
                         self._buckets.popitem(last=False)
@@ -68,7 +83,7 @@ class SlidingWindowRateLimiter:
                 retry_after = max(1, math.ceil(hits[0] + window_seconds - now))
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="rate_limit_exceeded",
+                    detail=detail,
                     headers={"Retry-After": str(retry_after)},
                 )
             hits.append(now)

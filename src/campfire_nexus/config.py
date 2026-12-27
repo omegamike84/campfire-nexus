@@ -90,6 +90,24 @@ class NexusSettings(BaseSettings):
     NEXUS_RATE_LIMIT_REPORT_PER_MINUTE: int = Field(default=15, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_UNLIST_PER_MINUTE: int = Field(default=20, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE: int = Field(default=5, ge=0, le=10_000)
+    telemetry_daily_quota_per_ip: int = Field(
+        default=24,
+        ge=0,
+        le=100_000,
+        validation_alias=AliasChoices(
+            "NEXUS_TELEMETRY_DAILY_QUOTA_PER_IP",
+            "telemetry_daily_quota_per_ip",
+        ),
+    )
+    reports_daily_quota_per_ip: int = Field(
+        default=10,
+        ge=0,
+        le=100_000,
+        validation_alias=AliasChoices(
+            "NEXUS_REPORTS_DAILY_QUOTA_PER_IP",
+            "reports_daily_quota_per_ip",
+        ),
+    )
     NEXUS_SNAPSHOT_CACHE_TTL_SECONDS: float = Field(default=8.0, ge=0.0, le=60.0)
     NEXUS_OWNERSHIP_CACHE_TTL_SECONDS: int = Field(default=12 * 3600, ge=0, le=86400)
     NEXUS_REAPER_INTERVAL_SECONDS: float = Field(default=300.0, ge=1.0, le=3600.0)

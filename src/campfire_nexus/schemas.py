@@ -94,6 +94,8 @@ class DirectoryResponse(BaseModel):
     cards: list[dict[str, Any]]
     edges: list[DirectoryEdge]
     total: int
+    limit: int = 100
+    offset: int = 0
     generated_at: str
 
 
