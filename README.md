@@ -19,8 +19,9 @@ export POSTGRES_PASSWORD=$(openssl rand -hex 24)
 export NEXUS_SECRET_KEY=$(openssl rand -hex 32)
 export NEXUS_ADMIN_TOKEN=$(openssl rand -hex 32)
 docker compose up -d --build
-docker compose exec nexus alembic upgrade head
 ```
+
+The container automatically runs `alembic upgrade head` on startup (set `NEXUS_AUTO_MIGRATE=false` to manage migrations manually via `docker compose exec nexus alembic upgrade head`).
 
 Place a TLS 1.3 reverse proxy (e.g., Caddy 2.10+ with `X25519MLKEM768`) in front of `127.0.0.1:8080` and set `NEXUS_TRUSTED_PROXY_CIDRS` to your proxy's IP/CIDR (e.g., `127.0.0.1/32`).
 
@@ -56,6 +57,7 @@ docker compose exec nexus alembic upgrade head
 | `NEXUS_REAPER_INTERVAL_SECONDS` | `300.0` | Background reaper interval (`5m` default) for expired active listings, nonces, `>30d` telemetry, and `>90d` abuse reports. |
 | `NEXUS_RATE_LIMIT_*_PER_MINUTE` | `30`/`60`/`120`/`60`/`15`/`20`/`5` | Per-IP rate limits for `CHECKIN`, `TELEMETRY`, `DIRECTORY`, `TELEMETRY_SUMMARY`, `REPORT`, `UNLIST`, and `ADMIN` (`5/min/IP`). |
 | `NEXUS_AUTO_CREATE_TABLES` | `false` | Dev/test helper; use `alembic upgrade head` in production. |
+| `NEXUS_AUTO_MIGRATE` | `true` *(Docker)* | Runs `alembic upgrade head` on Docker container startup before starting Uvicorn (`false` to run migrations manually). |
 
 ## API Overview
 
