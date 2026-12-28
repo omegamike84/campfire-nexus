@@ -476,7 +476,7 @@ def test_valid_2of3_migration_updates_listing_portals_contact_and_caches(nexus_e
         "new_domain": "new.example",
         "new_api_base_url": "https://new.example",
         "migration_seq": 1,
-        "updated_portal_refs": 2,
+        "updated_portal_refs": 0,
     }
 
     # Verify DB state updated atomically
@@ -506,9 +506,9 @@ def test_valid_2of3_migration_updates_listing_portals_contact_and_caches(nexus_e
         p2 = session.scalar(
             select(DirectoryListing).where(DirectoryListing.domain == "peer2.example")
         )
-        assert p1 is not None and p1.linked_portals_json == ["new.example", "peer2.example"]
-        # Deduped when peer already linked both old.example and new.example
-        assert p2 is not None and p2.linked_portals_json == ["new.example"]
+        # Peer servers' signed linked_portals_json MUST NOT be rewritten ahead of their own check-in
+        assert p1 is not None and p1.linked_portals_json == ["old.example", "peer2.example"]
+        assert p2 is not None and p2.linked_portals_json == ["old.example", "new.example"]
 
         # Contact re-encrypted under new_domain AAD
         contact_row = session.scalar(
@@ -1285,6 +1285,8 @@ def test_migrated_directory_response_does_not_serve_stale_domain_or_key(nexus_en
     assert env["awaiting_checkin"] is True
     assert env["migration_seq"] == 1
     assert env["signature"] is None
+    assert "migration_cert" in env
+    assert env["migration_cert"]["cert_payload"]["new_domain"] == "new-dir.example"
     card_out = env["card"]
     assert card_out["domain"] == "new-dir.example"
     assert card_out["api_base_url"] == "https://new-dir.example"

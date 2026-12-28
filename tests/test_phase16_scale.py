@@ -378,6 +378,35 @@ def test_incremental_mutual_edges_lifecycle_matches_full_recompute(tmp_path: Pat
         )
         r_mig = client.post("/api/v1/nexus/migrate", json=mig)
         assert r_mig.status_code == 200, r_mig.text
+        # Before peers re-sign cards attesting to z.example, only (b, c) remains verified.
+        assert _db_edges(sf) == [("b.example", "c.example")]
+        assert _db_edges(sf) == _recomputed_active_edges(sf)
+
+        # Once b and c check in with signed cards linking z.example, mutual edges restore.
+        clock.now += 5
+        card_b2, sig_b2 = _sign_card(
+            domain="b.example",
+            identity=id_b,
+            now=clock.now,
+            linked_portals=["z.example", "c.example"],
+        )
+        assert (
+            client.post("/api/v1/nexus/checkin", json={"card": card_b2, "signature": sig_b2})
+            .status_code
+            == 200
+        )
+        card_c2, sig_c2 = _sign_card(
+            domain="c.example",
+            identity=id_c,
+            now=clock.now,
+            linked_portals=["z.example", "b.example"],
+            ttl_seconds=600,
+        )
+        assert (
+            client.post("/api/v1/nexus/checkin", json={"card": card_c2, "signature": sig_c2})
+            .status_code
+            == 200
+        )
         assert _db_edges(sf) == [
             ("b.example", "c.example"),
             ("b.example", "z.example"),

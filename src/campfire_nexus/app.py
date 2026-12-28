@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import time
 from collections import OrderedDict
@@ -1021,6 +1022,7 @@ def create_app(
         return response
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+    pqc_verify_sem = asyncio.Semaphore(max(2, min(8, os.cpu_count() or 4)))
 
     def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
         client_key = extract_client_key(
@@ -1213,15 +1215,16 @@ def create_app(
         now = int(clock())
 
         try:
-            verified = await asyncio.to_thread(
-                verify_server_card_envelope,
-                body.card,
-                body.signature,
-                allowlist=cfg.allowlist_tuple,
-                max_ttl_seconds=cfg.NEXUS_MAX_CARD_TTL_SECONDS,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                now=now,
-            )
+            async with pqc_verify_sem:
+                verified = await asyncio.to_thread(
+                    verify_server_card_envelope,
+                    body.card,
+                    body.signature,
+                    allowlist=cfg.allowlist_tuple,
+                    max_ttl_seconds=cfg.NEXUS_MAX_CARD_TTL_SECONDS,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1500,18 +1503,20 @@ def create_app(
         body: MigrationRequest,
     ) -> MigrationResponse:
         _check_rate_limit(request, "migrate", cfg.NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE)
+        _check_daily_quota(request, "migrate", getattr(cfg, "migrate_daily_quota_per_ip", 20))
         now = int(clock())
 
         try:
-            verified = await asyncio.to_thread(
-                verify_migration_certificate,
-                body.cert_payload,
-                body.stewards,
-                body.quorum_sigs,
-                allowlist=cfg.allowlist_tuple,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                now=now,
-            )
+            async with pqc_verify_sem:
+                verified = await asyncio.to_thread(
+                    verify_migration_certificate,
+                    body.cert_payload,
+                    body.stewards,
+                    body.quorum_sigs,
+                    allowlist=cfg.allowlist_tuple,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1706,6 +1711,11 @@ def create_app(
                     "migrated_from": verified.old_domain,
                     "awaiting_checkin": True,
                     "migration_seq": verified.monotonic_seq,
+                    "migration_cert": {
+                        "cert_payload": body.cert_payload,
+                        "stewards": body.stewards,
+                        "quorum_sigs": body.quorum_sigs,
+                    },
                 }
                 total_occ, open_seats, search_text = _compute_listing_search_fields(
                     domain=verified.new_domain,
@@ -1741,32 +1751,10 @@ def create_app(
                         )
                     )
 
+                # Do not rewrite peer servers' signed linked_portals_json or synthesize
+                # unverified mutual edges before those peers check in with a signed card
+                # attesting to verified.new_domain.
                 updated_portal_refs = 0
-                if domain_changed:
-                    other_active = session.scalars(
-                        select(DirectoryListing).where(
-                            DirectoryListing.status == "active",
-                            DirectoryListing.id != listing.id,
-                        )
-                    ).all()
-                    for other in other_active:
-                        portals = list(other.linked_portals_json or ())
-                        if verified.old_domain in portals:
-                            new_portals: list[str] = []
-                            seen_p: set[str] = set()
-                            for peer in portals:
-                                mapped = (
-                                    verified.new_domain if peer == verified.old_domain else peer
-                                )
-                                if mapped not in seen_p:
-                                    seen_p.add(mapped)
-                                    new_portals.append(mapped)
-                            other.linked_portals_json = new_portals
-                            other.updated_at = now
-                            updated_portal_refs += 1
-                    session.flush()
-
-                _sync_mutual_edges_for_domain(session, verified.new_domain)
                 session.commit()
                 return updated_portal_refs
 
@@ -1825,18 +1813,19 @@ def create_app(
         stored_sig_pub = await asyncio.to_thread(_load_listing_key)
 
         try:
-            _, nonce, _ = await asyncio.to_thread(
-                verify_unlist_proof,
-                action=body.action,
-                domain=body.domain,
-                timestamp=body.timestamp,
-                nonce=body.nonce,
-                signature_b64=body.signature,
-                expected_domain=norm_domain,
-                stored_sig_pub=stored_sig_pub,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                now=now,
-            )
+            async with pqc_verify_sem:
+                _, nonce, _ = await asyncio.to_thread(
+                    verify_unlist_proof,
+                    action=body.action,
+                    domain=body.domain,
+                    timestamp=body.timestamp,
+                    nonce=body.nonce,
+                    signature_b64=body.signature,
+                    expected_domain=norm_domain,
+                    stored_sig_pub=stored_sig_pub,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
