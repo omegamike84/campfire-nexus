@@ -525,6 +525,8 @@ def test_ownership_callback_mismatches_rejected(nexus_env):
         "https://[2002:7f00:0001::]/api/v1/info",
         "https://[64:ff9b::127.0.0.1]/api/v1/info",
         "https://[64:ff9b::8.8.8.8]/api/v1/info",
+        "https://[64:ff9b:1::10.0.0.1]/api/v1/info",
+        "https://[64:ff9b:1::1]/api/v1/info",
         "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/api/v1/info",
         "https://public.example/api/v1/info?foo=bar",
         "https://2130706433/api/v1/info",

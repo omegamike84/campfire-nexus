@@ -34,6 +34,27 @@ class CheckinResponse(BaseModel):
     expires_at: str
     verified_at: int
     admin_contact_stored: bool
+    community_id: str | None = None
+
+
+class MigrationRequest(BaseModel):
+    """M-of-N steward-signed DomainMigrationCertificate submission."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cert_payload: dict[str, Any]
+    stewards: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+    quorum_sigs: list[dict[str, Any]] = Field(default_factory=list, max_length=64)
+
+
+class MigrationResponse(BaseModel):
+    status: Literal["migrated"] = "migrated"
+    community_id: str
+    old_domain: str
+    new_domain: str
+    new_api_base_url: str
+    migration_seq: int
+    updated_portal_refs: int
 
 
 class UnlistProofRequest(BaseModel):
@@ -94,6 +115,8 @@ class DirectoryResponse(BaseModel):
     cards: list[dict[str, Any]]
     edges: list[DirectoryEdge]
     total: int
+    limit: int = 100
+    offset: int = 0
     generated_at: str
 
 

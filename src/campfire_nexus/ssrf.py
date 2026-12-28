@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
 _TEREDO_NETWORK = ipaddress.ip_network("2001:0000::/32")
 _OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _CLOUD_METADATA_IPS = frozenset(
@@ -62,6 +63,8 @@ def _check_ip_allowed(
     if isinstance(raw_addr, ipaddress.IPv6Address):
         if raw_addr in _NAT64_NETWORK:
             raise SsrfValidationError(f"Callback IP {raw_addr} is blocked (NAT64)")
+        if raw_addr in _NAT64_LOCAL_USE_NETWORK:
+            raise SsrfValidationError(f"Callback IP {raw_addr} is blocked (NAT64 local-use)")
         if raw_addr in _TEREDO_NETWORK:
             raise SsrfValidationError(f"Callback IP {raw_addr} is blocked (Teredo)")
     addr = _unwrap_ip(raw_addr)
@@ -151,9 +154,9 @@ def validate_and_resolve_callback_url(
     - Forbids userinfo (``@``), fragments (``#``), control chars, whitespace, and ``%`` zones.
     - Forbids query strings unless ``allow_query=True``.
     - Blocks loopback, private, CGNAT (``100.64.0.0/10``), link-local, multicast, reserved,
-      unspecified, NAT64 (``64:ff9b::/96``), Teredo (``2001:0000::/32``), and cloud metadata
-      IPs on both literal (including obfuscated IPv4, IPv4-mapped IPv6, and ``sixtofour``)
-      and resolved DNS answers.
+      unspecified, NAT64 (``64:ff9b::/96``, ``64:ff9b:1::/48``), Teredo (``2001:0000::/32``),
+      and cloud metadata IPs on both literal (including obfuscated IPv4, IPv4-mapped IPv6,
+      and ``sixtofour``) and resolved DNS answers.
     - Link-local, NAT64, Teredo, and cloud metadata IPs remain blocked even when allowlisted.
     """
     if not isinstance(url, str):

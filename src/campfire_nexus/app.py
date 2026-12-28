@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
+import os
+import re
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
@@ -18,12 +21,12 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, delete, event, func, select, text
+from sqlalchemy import and_, create_engine, delete, event, func, inspect, or_, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from campfire_nexus import __version__
 from campfire_nexus.config import NexusSettings
@@ -32,6 +35,7 @@ from campfire_nexus.models import (
     AdminContactInternal,
     Base,
     DirectoryListing,
+    DirectoryMutualEdge,
     TelemetryReport,
     UnlistReplayNonce,
 )
@@ -45,10 +49,15 @@ from campfire_nexus.pqc import (
     encrypt_admin_contact,
     format_utc_iso,
     normalize_card_domain,
+    verify_migration_certificate,
     verify_server_card_envelope,
     verify_unlist_proof,
 )
-from campfire_nexus.rate_limit import SlidingWindowRateLimiter, extract_client_key
+from campfire_nexus.rate_limit import (
+    DAILY_WINDOW_SECONDS,
+    SlidingWindowRateLimiter,
+    extract_client_key,
+)
 from campfire_nexus.schemas import (
     AbuseReportRequest,
     AbuseReportResponse,
@@ -61,6 +70,8 @@ from campfire_nexus.schemas import (
     CheckinResponse,
     DirectoryEdge,
     DirectoryResponse,
+    MigrationRequest,
+    MigrationResponse,
     TelemetryAckResponse,
     TelemetryPayload,
     TelemetrySummaryResponse,
@@ -78,6 +89,8 @@ logger = logging.getLogger("campfire_nexus")
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TELEMETRY_WINDOW_SECONDS = 30 * 86400
 _ABUSE_REPORT_RETENTION_SECONDS = 90 * 86400
+_MAX_SIGNED_BODY_BYTES = 128 * 1024
+_BODY_LIMIT_PATHS = frozenset({"/api/v1/nexus/checkin", "/api/v1/nexus/migrate"})
 _OCCUPANCY_BUCKETS = ("0", "1-5", "6-15", "16-50", "51+")
 _HTML_CSP = (
     "default-src 'self'; "
@@ -99,22 +112,14 @@ class _PortalNode(Protocol):
     linked_portals_json: list[str] | tuple[str, ...] | None
 
 
-@dataclass(frozen=True, slots=True)
-class _DirectorySnapshotItem:
-    domain: str
-    tags_lower: frozenset[str]
-    listed_rooms_json: tuple[dict[str, Any], ...]
-    linked_portals_json: tuple[str, ...]
-    card_envelope_json: dict[str, Any]
-    search_haystack: str
-    expires_at: int
+_DEFAULT_DIRECTORY_CACHE_KEY: tuple[Any, ...] = ("", "", "", None, None, 100, 0)
+_MAX_DIRECTORY_CACHE_ENTRIES = 256
+_FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 
 
 @dataclass(frozen=True, slots=True)
-class _DirectorySnapshot:
-    items: tuple[_DirectorySnapshotItem, ...]
-    all_edges: tuple[DirectoryEdge, ...]
-    generated_at: str
+class _DirectoryCachedEntry:
+    response: DirectoryResponse
     cached_at: int
 
 
@@ -127,39 +132,53 @@ class _TelemetrySnapshot:
 class SnapshotCache:
     """Thread-safe short-TTL snapshot cache for directory and telemetry summary reads."""
 
-    def __init__(self, *, ttl_seconds: float = 8.0) -> None:
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = 8.0,
+        max_directory_entries: int = _MAX_DIRECTORY_CACHE_ENTRIES,
+    ) -> None:
         self._lock = Lock()
         self._ttl_seconds = ttl_seconds
-        self._directory: _DirectorySnapshot | None = None
+        self._max_directory_entries = max(1, max_directory_entries)
+        self._directory_entries: OrderedDict[tuple[Any, ...], _DirectoryCachedEntry] = (
+            OrderedDict()
+        )
         self._telemetry: _TelemetrySnapshot | None = None
 
-    def get_directory(self, now: int) -> _DirectorySnapshot | None:
+    def get_directory(
+        self,
+        now: int,
+        key: tuple[Any, ...] = _DEFAULT_DIRECTORY_CACHE_KEY,
+    ) -> DirectoryResponse | None:
         if self._ttl_seconds <= 0:
             return None
         with self._lock:
-            snap = self._directory
-            if snap is None:
+            entry = self._directory_entries.get(key)
+            if entry is None:
                 return None
-            age = now - snap.cached_at
+            age = now - entry.cached_at
             if 0 <= age < self._ttl_seconds:
-                return snap
-            self._directory = None
+                self._directory_entries.move_to_end(key)
+                return entry.response
+            self._directory_entries.pop(key, None)
             return None
 
     def set_directory(
         self,
-        items: tuple[_DirectorySnapshotItem, ...],
-        all_edges: tuple[DirectoryEdge, ...],
-        generated_at: str,
+        response: DirectoryResponse,
         now: int,
+        key: tuple[Any, ...] = _DEFAULT_DIRECTORY_CACHE_KEY,
     ) -> None:
         if self._ttl_seconds <= 0:
             return
         with self._lock:
-            self._directory = _DirectorySnapshot(
-                items=items,
-                all_edges=all_edges,
-                generated_at=generated_at,
+            if key in self._directory_entries:
+                self._directory_entries.move_to_end(key)
+            elif len(self._directory_entries) >= self._max_directory_entries:
+                self._directory_entries.popitem(last=False)
+            self._directory_entries[key] = _DirectoryCachedEntry(
+                response=response,
                 cached_at=now,
             )
 
@@ -184,7 +203,7 @@ class SnapshotCache:
 
     def invalidate_directory(self) -> None:
         with self._lock:
-            self._directory = None
+            self._directory_entries.clear()
 
     def invalidate_telemetry(self) -> None:
         with self._lock:
@@ -192,7 +211,7 @@ class SnapshotCache:
 
     def invalidate_all(self) -> None:
         with self._lock:
-            self._directory = None
+            self._directory_entries.clear()
             self._telemetry = None
 
 
@@ -278,6 +297,18 @@ def prune_expired_records(
     telemetry_cutoff = now - _TELEMETRY_WINDOW_SECONDS
     abuse_cutoff = now - _ABUSE_REPORT_RETENTION_SECONDS
     with session_factory() as session:
+        expired_domains_subq = select(DirectoryListing.domain).where(
+            DirectoryListing.status == "active",
+            DirectoryListing.expires_at <= now,
+        )
+        session.execute(
+            delete(DirectoryMutualEdge).where(
+                or_(
+                    DirectoryMutualEdge.source_domain.in_(expired_domains_subq),
+                    DirectoryMutualEdge.target_domain.in_(expired_domains_subq),
+                )
+            )
+        )
         listings_res = session.execute(
             delete(DirectoryListing).where(
                 DirectoryListing.status == "active",
@@ -326,6 +357,111 @@ def _create_db_engine(database_url: str) -> Engine:
     )
 
 
+class _MaxBodySizeMiddleware:
+    """Pure ASGI middleware capping request body size on pre-auth signed endpoints."""
+
+    def __init__(self, app: Any, *, paths: frozenset[str], max_bytes: int) -> None:
+        self.app = app
+        self.paths = paths
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") not in ("POST", "PUT", "PATCH")
+            or scope.get("path", "").rstrip("/") not in self.paths
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_value in scope.get("headers", ()):
+            if header_name.lower() == b"content-length":
+                try:
+                    content_length = int(header_value.decode("latin-1").strip())
+                except ValueError:
+                    resp = JSONResponse(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        content={"detail": "invalid_content_length"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if content_length > self.max_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": "request_body_too_large"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > self.max_bytes:
+                resp = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request_body_too_large"},
+                )
+                await resp(scope, receive, send)
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        full_body = b"".join(chunks)
+        replayed = False
+
+        async def _replay_receive() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
+
+
+def _ensure_phase15_columns(engine: Engine) -> None:
+    """Lightweight schema upgrade for existing SQLite/PostgreSQL databases."""
+    inspector = inspect(engine)
+    if not inspector.has_table("directory_listings"):
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("directory_listings")}
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("directory_listings")}
+    with engine.begin() as conn:
+        if "community_id" not in existing_cols:
+            conn.execute(text("ALTER TABLE directory_listings ADD COLUMN community_id VARCHAR(96)"))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_community_id "
+                    "ON directory_listings (community_id)"
+                )
+            )
+        if "migration_seq" not in existing_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE directory_listings "
+                    "ADD COLUMN migration_seq INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+        if (
+            engine.dialect.name in ("sqlite", "postgresql")
+            and "uq_directory_listings_community_id" not in existing_indexes
+        ):
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_directory_listings_community_id "
+                    "ON directory_listings (community_id) "
+                    "WHERE community_id IS NOT NULL"
+                )
+            )
+
+
 def _room_theme(room: dict[str, Any]) -> str:
     raw = room.get("theme") or room.get("theme_tag") or room.get("scene_id") or ""
     return str(raw).strip().lower()
@@ -344,6 +480,397 @@ def _room_open_seats(room: dict[str, Any]) -> int:
     ):
         return max(0, max_occ - occ)
     return 0
+
+
+def _compute_listing_search_fields(
+    *,
+    domain: str,
+    community_name: str,
+    description: str,
+    tags: Sequence[str],
+    listed_rooms: Sequence[dict[str, Any]],
+) -> tuple[int, int, str]:
+    """Compute indexed (total_occupants, open_seats, search_text) for a listing."""
+    total_occupants = 0
+    open_seats = 0
+    for room in listed_rooms:
+        if not isinstance(room, dict):
+            continue
+        occ = room.get("occupant_count")
+        if isinstance(occ, int) and not isinstance(occ, bool) and occ >= 0:
+            total_occupants += occ
+        open_seats += _room_open_seats(room)
+    search_text = " ".join(
+        [
+            domain,
+            community_name,
+            description,
+            " ".join(str(t) for t in tags),
+        ]
+    ).lower()
+    return total_occupants, open_seats, search_text
+
+
+def _remove_mutual_edges_for_domain(session: Session, domain: str) -> None:
+    """Delete all canonical mutual edges referencing ``domain``."""
+    session.execute(
+        delete(DirectoryMutualEdge).where(
+            or_(
+                DirectoryMutualEdge.source_domain == domain,
+                DirectoryMutualEdge.target_domain == domain,
+            )
+        )
+    )
+
+
+def _sync_mutual_edges_for_domain(session: Session, domain: str) -> None:
+    """Incrementally reconcile ``directory_mutual_edges`` for a single ``domain``.
+
+    Maintains the canonical ordered pair invariant ``source_domain < target_domain``
+    and links pairs iff both endpoints are ``status == 'active'`` and mutually
+    list one another in ``linked_portals_json``.
+    """
+    _remove_mutual_edges_for_domain(session, domain)
+
+    listing = session.scalar(
+        select(DirectoryListing).where(
+            DirectoryListing.domain == domain,
+            DirectoryListing.status == "active",
+        )
+    )
+    if listing is None:
+        return
+
+    candidate_peers = {
+        p for p in (listing.linked_portals_json or ()) if isinstance(p, str) and p and p != domain
+    }
+    if not candidate_peers:
+        return
+
+    peer_rows = session.execute(
+        select(DirectoryListing.domain, DirectoryListing.linked_portals_json).where(
+            DirectoryListing.domain.in_(candidate_peers),
+            DirectoryListing.status == "active",
+        )
+    ).all()
+
+    new_edges: list[DirectoryMutualEdge] = []
+    for peer_domain, peer_portals in peer_rows:
+        if peer_domain == domain:
+            continue
+        if domain in (peer_portals or ()):
+            src, dst = (domain, peer_domain) if domain < peer_domain else (peer_domain, domain)
+            new_edges.append(DirectoryMutualEdge(source_domain=src, target_domain=dst))
+    if new_edges:
+        session.add_all(new_edges)
+
+
+def _escape_like(value: str) -> str:
+    """Escape SQL LIKE wildcards so user-supplied filters match literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_fts5_search_query(raw_value: str) -> str | None:
+    """Build an injection-safe SQLite FTS5 prefix query scoped to ``search_text``."""
+    tokens = _FTS_TOKEN_RE.findall(raw_value.lower())
+    if not tokens:
+        return None
+    parts = [f'"{tok.replace(chr(34), chr(34) * 2)}"*' for tok in tokens]
+    return f"search_text : ({' '.join(parts)})"
+
+
+def _build_fts5_tag_query(tag_norm: str) -> str | None:
+    """Build an injection-safe SQLite FTS5 phrase query scoped to ``tags_text``."""
+    tokens = _FTS_TOKEN_RE.findall(tag_norm.lower())
+    if not tokens:
+        return None
+    if len(tokens) == 1:
+        tok = tokens[0].replace('"', '""')
+        return f'tags_text : "{tok}"'
+    phrase = " ".join(t.replace('"', '""') for t in tokens)
+    return f'tags_text : "{phrase}"'
+
+
+def _build_pg_tsquery(raw_value: str) -> str | None:
+    """Build an injection-safe PostgreSQL ``to_tsquery('simple', ...)`` prefix query."""
+    tokens = _FTS_TOKEN_RE.findall(raw_value.lower())
+    if not tokens:
+        return None
+    return " & ".join(f"{tok}:*" for tok in tokens)
+
+
+def _sqlite_cross_join_execute(
+    session: Session,
+    *,
+    select_expr: str,
+    from_sql: str,
+    conditions: Sequence[Any],
+    order_by_sql: str = "",
+    limit: int | None = None,
+    offset: int | None = None,
+) -> Any:
+    """Execute a SQLite CROSS JOIN query with SQLAlchemy-compiled bound parameters."""
+    assert session.bind is not None
+    compiled = and_(*conditions).compile(dialect=session.bind.dialect)
+    sql = f"SELECT {select_expr} FROM {from_sql} WHERE {compiled}"  # noqa: S608
+    if order_by_sql:
+        sql += f" ORDER BY {order_by_sql}"
+    pos_params = [compiled.params[name] for name in (compiled.positiontup or ())]
+    if limit is not None:
+        sql += " LIMIT ?"
+        pos_params.append(limit)
+    if offset is not None:
+        sql += " OFFSET ?"
+        pos_params.append(offset)
+    return session.connection().exec_driver_sql(sql, tuple(pos_params))
+
+
+def _decode_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _ensure_sqlite_fts5(engine: Engine) -> bool:
+    """Create and sync SQLite FTS5 virtual table + triggers if supported."""
+    if engine.dialect.name != "sqlite":
+        return False
+    try:
+        with engine.begin() as conn:
+            existed = (
+                conn.execute(
+                    text(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type='table' AND name='directory_listings_fts'"
+                    )
+                ).first()
+                is not None
+            )
+            conn.execute(
+                text(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS directory_listings_fts "
+                    "USING fts5(search_text, tags_text, tokenize='unicode61')"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TRIGGER IF NOT EXISTS trg_directory_listings_fts_ai "
+                    "AFTER INSERT ON directory_listings BEGIN "
+                    "  INSERT INTO directory_listings_fts(rowid, search_text, tags_text) "
+                    "  VALUES (new.rowid, coalesce(new.search_text, ''), "
+                    "          lower(coalesce(CAST(new.tags_json AS TEXT), ''))); "
+                    "END"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TRIGGER IF NOT EXISTS trg_directory_listings_fts_ad "
+                    "AFTER DELETE ON directory_listings BEGIN "
+                    "  DELETE FROM directory_listings_fts WHERE rowid = old.rowid; "
+                    "END"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TRIGGER IF NOT EXISTS trg_directory_listings_fts_au "
+                    "AFTER UPDATE OF search_text, tags_json ON directory_listings BEGIN "
+                    "  DELETE FROM directory_listings_fts WHERE rowid = old.rowid; "
+                    "  INSERT INTO directory_listings_fts(rowid, search_text, tags_text) "
+                    "  VALUES (new.rowid, coalesce(new.search_text, ''), "
+                    "          lower(coalesce(CAST(new.tags_json AS TEXT), ''))); "
+                    "END"
+                )
+            )
+            if not existed:
+                conn.execute(text("DELETE FROM directory_listings_fts"))
+                conn.execute(
+                    text(
+                        "INSERT INTO directory_listings_fts(rowid, search_text, tags_text) "
+                        "SELECT rowid, coalesce(search_text, ''), "
+                        "       lower(coalesce(CAST(tags_json AS TEXT), '')) "
+                        "FROM directory_listings"
+                    )
+                )
+        return True
+    except OperationalError as exc:
+        logger.warning("SQLite FTS5 unavailable, falling back to SQL LIKE: %s", exc)
+        return False
+
+
+def _sqlite_fts5_exists(engine: Engine) -> bool:
+    if engine.dialect.name != "sqlite":
+        return False
+    with engine.connect() as conn:
+        return (
+            conn.execute(
+                text(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='directory_listings_fts'"
+                )
+            ).first()
+            is not None
+        )
+
+
+def _ensure_phase16_scale_schema(engine: Engine) -> bool:
+    """Idempotently add Phase 16 scale columns, mutual edges table, backfill & indexes.
+
+    Returns True when SQLite FTS5 (``directory_listings_fts``) is ready for queries.
+    """
+    inspector = inspect(engine)
+    if not inspector.has_table("directory_listings"):
+        return False
+
+    existing_cols = {col["name"] for col in inspector.get_columns("directory_listings")}
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("directory_listings")}
+    edges_existed = inspector.has_table("directory_mutual_edges")
+    added_any_col = False
+
+    with engine.begin() as conn:
+        if "total_occupants" not in existing_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE directory_listings "
+                    "ADD COLUMN total_occupants INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            added_any_col = True
+        if "open_seats" not in existing_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE directory_listings "
+                    "ADD COLUMN open_seats INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            added_any_col = True
+        if "search_text" not in existing_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE directory_listings "
+                    "ADD COLUMN search_text TEXT NOT NULL DEFAULT ''"
+                )
+            )
+            added_any_col = True
+
+        if "ix_directory_listings_total_occupants" not in existing_indexes:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_total_occupants "
+                    "ON directory_listings (total_occupants)"
+                )
+            )
+        if "ix_directory_listings_open_seats" not in existing_indexes:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_open_seats "
+                    "ON directory_listings (open_seats)"
+                )
+            )
+        if "ix_directory_listings_status_expires_open_seats" not in existing_indexes:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_status_expires_open_seats "
+                    "ON directory_listings (status, expires_at, open_seats)"
+                )
+            )
+        if "ix_directory_listings_status_expires_total_occ" not in existing_indexes:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_status_expires_total_occ "
+                    "ON directory_listings (status, expires_at, total_occupants)"
+                )
+            )
+
+        if not edges_existed:
+            DirectoryMutualEdge.__table__.create(bind=conn, checkfirst=True)
+
+        if engine.dialect.name == "postgresql":
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_tags_gin "
+                    "ON directory_listings USING gin ((tags_json::jsonb))"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_search_fts "
+                    "ON directory_listings "
+                    "USING gin (to_tsvector('simple', coalesce(search_text, '')))"
+                )
+            )
+
+    # Backfill denormalized search/occupancy fields for newly upgraded or unpopulated rows.
+    sf = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with sf() as session:
+        backfill_stmt = select(DirectoryListing)
+        if not added_any_col:
+            backfill_stmt = backfill_stmt.where(
+                DirectoryListing.search_text == "",
+                DirectoryListing.domain != "",
+            )
+        rows_to_backfill = list(session.scalars(backfill_stmt))
+        for row in rows_to_backfill:
+            total_occ, open_seats, search_text = _compute_listing_search_fields(
+                domain=row.domain,
+                community_name=row.community_name,
+                description=row.description,
+                tags=row.tags_json or (),
+                listed_rooms=row.listed_rooms_json or (),
+            )
+            row.total_occupants = total_occ
+            row.open_seats = open_seats
+            row.search_text = search_text
+
+        should_backfill_edges = added_any_col or not edges_existed
+        if not should_backfill_edges:
+            has_any_edge = session.scalar(select(DirectoryMutualEdge.source_domain).limit(1))
+            if has_any_edge is None:
+                # Only backfill if there are active listings (handles fresh create_all upgrades).
+                has_active = session.scalar(
+                    select(DirectoryListing.domain)
+                    .where(DirectoryListing.status == "active")
+                    .limit(1)
+                )
+                should_backfill_edges = has_active is not None
+
+        if should_backfill_edges:
+            active_nodes = list(
+                session.execute(
+                    select(DirectoryListing.domain, DirectoryListing.linked_portals_json).where(
+                        DirectoryListing.status == "active"
+                    )
+                ).all()
+            )
+            portal_map: dict[str, set[str]] = {
+                dom: {p for p in (portals or ()) if isinstance(p, str) and p and p != dom}
+                for dom, portals in active_nodes
+            }
+            existing_pairs = {
+                (src, dst)
+                for src, dst in session.execute(
+                    select(DirectoryMutualEdge.source_domain, DirectoryMutualEdge.target_domain)
+                ).all()
+            }
+            to_insert: list[DirectoryMutualEdge] = []
+            for src, src_peers in portal_map.items():
+                for dst in src_peers:
+                    if dst > src and (src, dst) not in existing_pairs:
+                        dst_peers = portal_map.get(dst)
+                        if dst_peers is not None and src in dst_peers:
+                            to_insert.append(
+                                DirectoryMutualEdge(source_domain=src, target_domain=dst)
+                            )
+            if to_insert:
+                session.add_all(to_insert)
+
+        if rows_to_backfill or should_backfill_edges:
+            session.commit()
+
+    return _ensure_sqlite_fts5(engine)
 
 
 def _compute_mutual_edges(listings: Sequence[_PortalNode]) -> list[DirectoryEdge]:
@@ -410,6 +937,10 @@ def create_app(
     )
     clock = now_fn if now_fn is not None else (lambda: int(time.time()))
     rate_limiter = SlidingWindowRateLimiter()
+    daily_rate_limiter = SlidingWindowRateLimiter(
+        max_keys=65_536,
+        now_fn=(lambda: float(clock())) if now_fn is not None else None,
+    )
     snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
     ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
 
@@ -419,11 +950,17 @@ def create_app(
         session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
         if cfg.NEXUS_AUTO_CREATE_TABLES:
             Base.metadata.create_all(engine)
+            _ensure_phase15_columns(engine)
+            sqlite_fts5_enabled = _ensure_phase16_scale_schema(engine)
+        else:
+            sqlite_fts5_enabled = _sqlite_fts5_exists(engine)
         app.state.engine = engine
         app.state.session_factory = session_factory
+        app.state.sqlite_fts5_enabled = sqlite_fts5_enabled
         app.state.settings = cfg
         app.state.http_client = callback_client
         app.state.rate_limiter = rate_limiter
+        app.state.daily_rate_limiter = daily_rate_limiter
         app.state.snapshot_cache = snapshot_cache
         app.state.ownership_cache = ownership_cache
 
@@ -461,6 +998,12 @@ def create_app(
         openapi_url="/api/openapi.json" if cfg.debug else None,
     )
 
+    app.add_middleware(
+        _MaxBodySizeMiddleware,
+        paths=_BODY_LIMIT_PATHS,
+        max_bytes=_MAX_SIGNED_BODY_BYTES,
+    )
+
     @app.middleware("http")
     async def _security_headers(request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
@@ -479,6 +1022,7 @@ def create_app(
         return response
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+    pqc_verify_sem = asyncio.Semaphore(max(2, min(8, os.cpu_count() or 4)))
 
     def _check_rate_limit(request: Request, bucket: str, limit: int) -> None:
         client_key = extract_client_key(
@@ -486,6 +1030,32 @@ def create_app(
             trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
         )
         rate_limiter.check(f"{bucket}:{client_key}", limit=limit, window_seconds=60.0)
+
+    def _check_daily_quota(request: Request, bucket: str, limit: int) -> None:
+        client_key = extract_client_key(
+            request,
+            trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
+        )
+        daily_rate_limiter.check(
+            f"{bucket}_daily:{client_key}",
+            limit=limit,
+            window_seconds=DAILY_WINDOW_SECONDS,
+            detail="daily_quota_exceeded",
+        )
+
+    def _require_active_listing(session: Session, norm_domain: str, now: int) -> None:
+        listing_id = session.scalar(
+            select(DirectoryListing.id).where(
+                DirectoryListing.domain == norm_domain,
+                DirectoryListing.status == "active",
+                DirectoryListing.expires_at > now,
+            )
+        )
+        if listing_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="listing_not_found",
+            )
 
     def _require_admin(
         request: Request,
@@ -514,6 +1084,93 @@ def create_app(
 
     def _session_factory(request: Request) -> sessionmaker[Session]:
         return request.app.state.session_factory
+
+    async def _verify_origin_ownership(
+        *,
+        domain: str,
+        api_base_url: str,
+        expected_sig_pub: bytes,
+    ) -> None:
+        """SSRF-hardened domain ownership callback to ``/api/v1/info``."""
+        info_url = f"{api_base_url}/api/v1/info"
+        try:
+            resp = await callback_client.get(
+                info_url,
+                headers={"Accept": "application/json"},
+                allowlist=cfg.allowlist_tuple,
+                timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+            )
+        except NexusTransportError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"ownership_callback_failed: {exc}",
+            ) from exc
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"ownership_callback_http_{resp.status_code}",
+            )
+
+        try:
+            info = json.loads(resp.content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="ownership_callback_invalid_json",
+            ) from exc
+
+        if not isinstance(info, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="ownership_callback_invalid_json",
+            )
+
+        if info.get("federation_enabled") is not True:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="federation_disabled_on_origin",
+            )
+
+        raw_home_domain = info.get("home_domain")
+        if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_missing_home_domain",
+            )
+        try:
+            origin_home_domain = normalize_card_domain(raw_home_domain)
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_invalid_home_domain",
+            ) from exc
+
+        card_host_only = domain.split(":", 1)[0]
+        if origin_home_domain != domain and origin_home_domain != card_host_only:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_home_domain_mismatch",
+            )
+
+        try:
+            origin_pub_bytes = decode_b64_exact(
+                info.get("server_sig_public_key"),
+                HYBRID_SIG_PUB_LEN,
+                "origin.server_sig_public_key",
+            )
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_invalid_sig_public_key",
+            ) from exc
+
+        if not hmac.compare_digest(origin_pub_bytes, expected_sig_pub):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_sig_public_key_mismatch",
+            )
 
     # ------------------------------------------------------------------
     # Public Health & Web Directory UI
@@ -558,15 +1215,16 @@ def create_app(
         now = int(clock())
 
         try:
-            verified = await asyncio.to_thread(
-                verify_server_card_envelope,
-                body.card,
-                body.signature,
-                allowlist=cfg.allowlist_tuple,
-                max_ttl_seconds=cfg.NEXUS_MAX_CARD_TTL_SECONDS,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                now=now,
-            )
+            async with pqc_verify_sem:
+                verified = await asyncio.to_thread(
+                    verify_server_card_envelope,
+                    body.card,
+                    body.signature,
+                    allowlist=cfg.allowlist_tuple,
+                    max_ttl_seconds=cfg.NEXUS_MAX_CARD_TTL_SECONDS,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -604,6 +1262,38 @@ def create_app(
                             status_code=status.HTTP_409_CONFLICT,
                             detail="stale_server_card",
                         )
+                    if (
+                        existing.community_id is not None
+                        and existing.community_id != verified.community_id
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_mismatch",
+                        )
+                if verified.community_id is not None:
+                    others = list(
+                        session.scalars(
+                            select(DirectoryListing)
+                            .where(
+                                DirectoryListing.community_id == verified.community_id,
+                                DirectoryListing.domain != verified.domain,
+                            )
+                            .order_by(
+                                DirectoryListing.created_at.asc(),
+                                DirectoryListing.domain.asc(),
+                            )
+                        )
+                    )
+                    if others:
+                        if any(other.status == "delisted" for other in others):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="community_delisted",
+                            )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered",
+                        )
 
         await asyncio.to_thread(_check_preconditions)
 
@@ -616,86 +1306,11 @@ def create_app(
             now,
         )
         if not callback_verified:
-            # SSRF-hardened domain ownership callback to /api/v1/info
-            info_url = f"{verified.api_base_url}/api/v1/info"
-            try:
-                resp = await callback_client.get(
-                    info_url,
-                    headers={"Accept": "application/json"},
-                    allowlist=cfg.allowlist_tuple,
-                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
-                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
-                )
-            except NexusTransportError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"ownership_callback_failed: {exc}",
-                ) from exc
-
-            if resp.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"ownership_callback_http_{resp.status_code}",
-                )
-
-            try:
-                info = json.loads(resp.content.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="ownership_callback_invalid_json",
-                ) from exc
-
-            if not isinstance(info, dict):
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="ownership_callback_invalid_json",
-                )
-
-            if info.get("federation_enabled") is not True:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="federation_disabled_on_origin",
-                )
-
-            raw_home_domain = info.get("home_domain")
-            if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_missing_home_domain",
-                )
-            try:
-                origin_home_domain = normalize_card_domain(raw_home_domain)
-            except CardVerificationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_invalid_home_domain",
-                ) from exc
-
-            card_host_only = verified.domain.split(":", 1)[0]
-            if origin_home_domain != verified.domain and origin_home_domain != card_host_only:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_home_domain_mismatch",
-                )
-
-            try:
-                origin_pub_bytes = decode_b64_exact(
-                    info.get("server_sig_public_key"),
-                    HYBRID_SIG_PUB_LEN,
-                    "origin.server_sig_public_key",
-                )
-            except CardVerificationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_invalid_sig_public_key",
-                ) from exc
-
-            if not hmac.compare_digest(origin_pub_bytes, verified.server_sig_public_key):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_sig_public_key_mismatch",
-                )
+            await _verify_origin_ownership(
+                domain=verified.domain,
+                api_base_url=verified.api_base_url,
+                expected_sig_pub=verified.server_sig_public_key,
+            )
 
         contact_stored = False
         encrypted_contact: tuple[bytes, bytes] | None = None
@@ -729,6 +1344,45 @@ def create_app(
                             status_code=status.HTTP_409_CONFLICT,
                             detail="stale_server_card",
                         )
+                    if (
+                        listing.community_id is not None
+                        and listing.community_id != verified.community_id
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_mismatch",
+                        )
+                if verified.community_id is not None:
+                    others = list(
+                        session.scalars(
+                            select(DirectoryListing)
+                            .where(
+                                DirectoryListing.community_id == verified.community_id,
+                                DirectoryListing.domain != verified.domain,
+                            )
+                            .order_by(
+                                DirectoryListing.created_at.asc(),
+                                DirectoryListing.domain.asc(),
+                            )
+                        )
+                    )
+                    if others:
+                        if any(other.status == "delisted" for other in others):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="community_delisted",
+                            )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered",
+                        )
+                total_occupants, open_seats, search_text = _compute_listing_search_fields(
+                    domain=verified.domain,
+                    community_name=verified.community_name,
+                    description=verified.description,
+                    tags=verified.tags,
+                    listed_rooms=verified.listed_rooms,
+                )
                 if listing is None:
                     listing = DirectoryListing(
                         domain=verified.domain,
@@ -743,6 +1397,11 @@ def create_app(
                         listed_rooms_json=verified.listed_rooms,
                         linked_portals_json=list(verified.linked_portals),
                         card_envelope_json=envelope_payload,
+                        community_id=verified.community_id,
+                        migration_seq=0,
+                        total_occupants=total_occupants,
+                        open_seats=open_seats,
+                        search_text=search_text,
                         status="active",
                         delist_reason=None,
                         issued_at=verified.issued_at,
@@ -753,7 +1412,16 @@ def create_app(
                         updated_at=now,
                     )
                     session.add(listing)
-                    session.flush()
+                    try:
+                        session.flush()
+                    except IntegrityError as exc:
+                        session.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered"
+                            if verified.community_id is not None
+                            else "listing_conflict",
+                        ) from exc
                 else:
                     listing.api_base_url = verified.api_base_url
                     listing.community_name = verified.community_name
@@ -766,11 +1434,19 @@ def create_app(
                     listing.listed_rooms_json = verified.listed_rooms
                     listing.linked_portals_json = list(verified.linked_portals)
                     listing.card_envelope_json = envelope_payload
+                    if verified.community_id is not None:
+                        listing.community_id = verified.community_id
+                    listing.total_occupants = total_occupants
+                    listing.open_seats = open_seats
+                    listing.search_text = search_text
                     listing.issued_at = verified.issued_at
                     listing.expires_at = verified.expires_at
                     listing.verified_at = now
                     listing.last_checkin_at = now
                     listing.updated_at = now
+                    session.flush()
+
+                _sync_mutual_edges_for_domain(session, verified.domain)
 
                 stored = False
                 if clear_contact:
@@ -818,6 +1494,281 @@ def create_app(
             expires_at=format_utc_iso(verified.expires_at),
             verified_at=now,
             admin_contact_stored=contact_stored,
+            community_id=verified.community_id,
+        )
+
+    @app.post("/api/v1/nexus/migrate", response_model=MigrationResponse, tags=["directory"])
+    async def migrate_community(
+        request: Request,
+        body: MigrationRequest,
+    ) -> MigrationResponse:
+        _check_rate_limit(request, "migrate", cfg.NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE)
+        _check_daily_quota(request, "migrate", getattr(cfg, "migrate_daily_quota_per_ip", 20))
+        now = int(clock())
+
+        try:
+            async with pqc_verify_sem:
+                verified = await asyncio.to_thread(
+                    verify_migration_certificate,
+                    body.cert_payload,
+                    body.stewards,
+                    body.quorum_sigs,
+                    allowlist=cfg.allowlist_tuple,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"invalid_migration_certificate: {exc}",
+            ) from exc
+
+        sf = _session_factory(request)
+
+        def _validate_migration_state(
+            session: Session,
+            *,
+            for_update: bool = False,
+        ) -> DirectoryListing:
+            stmt = (
+                select(DirectoryListing)
+                .where(DirectoryListing.community_id == verified.community_id)
+                .order_by(
+                    DirectoryListing.migration_seq.desc(),
+                    DirectoryListing.updated_at.desc(),
+                    DirectoryListing.domain.asc(),
+                )
+            )
+            if for_update:
+                stmt = stmt.with_for_update()
+            matches = list(session.scalars(stmt))
+            if not matches:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="community_not_found",
+                )
+            if any(row.status == "delisted" for row in matches):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="community_delisted",
+                )
+            if len(matches) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="community_id_conflict",
+                )
+            listing = matches[0]
+            if listing.status != "active":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="community_not_active",
+                )
+            if verified.monotonic_seq <= listing.migration_seq:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="stale_migration_seq",
+                )
+            if verified.old_domain != listing.domain:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="old_domain_mismatch",
+                )
+            if verified.new_domain != verified.old_domain:
+                target = session.scalar(
+                    select(DirectoryListing).where(
+                        DirectoryListing.domain == verified.new_domain
+                    )
+                )
+                if target is not None:
+                    if target.status == "delisted":
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="target_domain_delisted",
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="target_domain_already_occupied",
+                    )
+            return listing
+
+        def _check_preconditions() -> None:
+            with sf() as session:
+                _validate_migration_state(session)
+                if verified.new_domain != verified.old_domain and not cfg.NEXUS_SECRET_KEY.strip():
+                    has_contact = (
+                        session.scalar(
+                            select(AdminContactInternal.id).where(
+                                AdminContactInternal.domain == verified.old_domain
+                            )
+                        )
+                        is not None
+                    )
+                    if has_contact:
+                        logger.warning(
+                            "NEXUS_SECRET_KEY is missing; preserving admin contact and "
+                            "deferring migration %s -> %s",
+                            verified.old_domain,
+                            verified.new_domain,
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="contact_reencryption_unavailable",
+                        )
+
+        await asyncio.to_thread(_check_preconditions)
+
+        # Always actively probe the new origin to prove domain & key ownership.
+        await _verify_origin_ownership(
+            domain=verified.new_domain,
+            api_base_url=verified.new_api_base_url,
+            expected_sig_pub=verified.new_server_sig_public_key,
+        )
+
+        def _commit_migration() -> int:
+            with sf() as session:
+                listing = _validate_migration_state(session, for_update=True)
+                domain_changed = verified.new_domain != verified.old_domain
+
+                reencrypted_contact: tuple[bytes, bytes] | None = None
+                if domain_changed:
+                    contact_row = session.scalar(
+                        select(AdminContactInternal).where(
+                            AdminContactInternal.domain == verified.old_domain
+                        )
+                    )
+                    if contact_row is not None:
+                        if not cfg.NEXUS_SECRET_KEY.strip():
+                            logger.warning(
+                                "NEXUS_SECRET_KEY is missing; preserving admin contact and "
+                                "deferring migration %s -> %s",
+                                verified.old_domain,
+                                verified.new_domain,
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="contact_reencryption_unavailable",
+                            )
+                        try:
+                            plain_contact = decrypt_admin_contact(
+                                cfg.NEXUS_SECRET_KEY,
+                                verified.old_domain,
+                                contact_row.contact_ciphertext,
+                                contact_row.contact_nonce,
+                            )
+                            reencrypted_contact = encrypt_admin_contact(
+                                cfg.NEXUS_SECRET_KEY,
+                                verified.new_domain,
+                                plain_contact,
+                            )
+                        except NexusCryptoError as exc:
+                            logger.warning(
+                                "Could not re-encrypt admin contact during migration %s -> %s; "
+                                "preserving existing contact row",
+                                verified.old_domain,
+                                verified.new_domain,
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="contact_reencryption_unavailable",
+                            ) from exc
+                        # Remove FK child row before updating parent domain (SQLite FK safety).
+                        session.delete(contact_row)
+                        session.flush()
+                    # Remove mutual edge FK rows before updating parent domain (SQLite FK safety).
+                    _remove_mutual_edges_for_domain(session, verified.old_domain)
+                    session.flush()
+
+                old_envelope = dict(listing.card_envelope_json or {})
+                migrated_card = dict(old_envelope.get("card") or {})
+                migrated_card["domain"] = verified.new_domain
+                migrated_card["api_base_url"] = verified.new_api_base_url
+                migrated_card["server_sig_public_key"] = base64.b64encode(
+                    verified.new_server_sig_public_key
+                ).decode("ascii")
+                migrated_card["server_sig_fingerprint_sha384"] = (
+                    verified.new_server_sig_fingerprint_sha384
+                )
+                migrated_card["community_id"] = verified.community_id
+                if domain_changed:
+                    public_link = migrated_card.get("public_link")
+                    if isinstance(public_link, str):
+                        pl_host = (urlsplit(public_link).hostname or "").strip().lower().rstrip(".")
+                        if pl_host == verified.old_domain or pl_host.endswith(
+                            f".{verified.old_domain}"
+                        ):
+                            migrated_card["public_link"] = None
+                            listing.public_link = None
+
+                listing.domain = verified.new_domain
+                listing.api_base_url = verified.new_api_base_url
+                listing.server_sig_public_key = verified.new_server_sig_public_key
+                listing.server_sig_fingerprint_sha384 = (
+                    verified.new_server_sig_fingerprint_sha384
+                )
+                listing.card_envelope_json = {
+                    "card": migrated_card,
+                    "signature": None,
+                    "migrated_from": verified.old_domain,
+                    "awaiting_checkin": True,
+                    "migration_seq": verified.monotonic_seq,
+                    "migration_cert": {
+                        "cert_payload": body.cert_payload,
+                        "stewards": body.stewards,
+                        "quorum_sigs": body.quorum_sigs,
+                    },
+                }
+                total_occ, open_seats, search_text = _compute_listing_search_fields(
+                    domain=verified.new_domain,
+                    community_name=listing.community_name,
+                    description=listing.description,
+                    tags=listing.tags_json or (),
+                    listed_rooms=listing.listed_rooms_json or (),
+                )
+                listing.total_occupants = total_occ
+                listing.open_seats = open_seats
+                listing.search_text = search_text
+                listing.migration_seq = verified.monotonic_seq
+                listing.verified_at = now
+                listing.updated_at = now
+
+                try:
+                    session.flush()
+                except IntegrityError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="target_domain_already_occupied",
+                    ) from exc
+
+                if domain_changed and reencrypted_contact is not None:
+                    ct, nonce = reencrypted_contact
+                    session.add(
+                        AdminContactInternal(
+                            domain=verified.new_domain,
+                            contact_ciphertext=ct,
+                            contact_nonce=nonce,
+                            updated_at=now,
+                        )
+                    )
+
+                # Do not rewrite peer servers' signed linked_portals_json or synthesize
+                # unverified mutual edges before those peers check in with a signed card
+                # attesting to verified.new_domain.
+                updated_portal_refs = 0
+                session.commit()
+                return updated_portal_refs
+
+        updated_portal_refs = await asyncio.to_thread(_commit_migration)
+        ownership_cache.invalidate(verified.old_domain)
+        ownership_cache.invalidate(verified.new_domain)
+        snapshot_cache.invalidate_all()
+        return MigrationResponse(
+            community_id=verified.community_id,
+            old_domain=verified.old_domain,
+            new_domain=verified.new_domain,
+            new_api_base_url=verified.new_api_base_url,
+            migration_seq=verified.monotonic_seq,
+            updated_portal_refs=updated_portal_refs,
         )
 
     @app.delete(
@@ -862,18 +1813,19 @@ def create_app(
         stored_sig_pub = await asyncio.to_thread(_load_listing_key)
 
         try:
-            _, nonce, _ = await asyncio.to_thread(
-                verify_unlist_proof,
-                action=body.action,
-                domain=body.domain,
-                timestamp=body.timestamp,
-                nonce=body.nonce,
-                signature_b64=body.signature,
-                expected_domain=norm_domain,
-                stored_sig_pub=stored_sig_pub,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                now=now,
-            )
+            async with pqc_verify_sem:
+                _, nonce, _ = await asyncio.to_thread(
+                    verify_unlist_proof,
+                    action=body.action,
+                    domain=body.domain,
+                    timestamp=body.timestamp,
+                    nonce=body.nonce,
+                    signature_b64=body.signature,
+                    expected_domain=norm_domain,
+                    stored_sig_pub=stored_sig_pub,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    now=now,
+                )
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -921,6 +1873,7 @@ def create_app(
                         AdminContactInternal.domain == norm_domain
                     )
                 )
+                _remove_mutual_edges_for_domain(session, norm_domain)
                 session.delete(listing)
                 session.commit()
 
@@ -933,6 +1886,172 @@ def create_app(
     # Public Directory & Campsite Relay
     # ------------------------------------------------------------------
 
+    def _build_directory_conditions(
+        *,
+        now: int,
+        q_norm: str,
+        tag_norm: str,
+        theme_norm: str,
+        min_open_seats: int | None,
+        has_open_seats: bool | None,
+        dialect_name: str,
+        sqlite_fts5_enabled: bool,
+        include_sqlite_fts_in_where: bool = True,
+    ) -> tuple[list[Any], list[str]]:
+        """Build strictly parameterized SQL filter predicates for ``directory_listings``."""
+        conditions: list[Any] = [
+            DirectoryListing.status == "active",
+            DirectoryListing.expires_at > now,
+        ]
+        if has_open_seats is True:
+            conditions.append(DirectoryListing.open_seats > 0)
+        elif has_open_seats is False:
+            conditions.append(DirectoryListing.open_seats == 0)
+
+        fts_clauses: list[str] = []
+        if q_norm:
+            q_like = f"%{_escape_like(q_norm)}%"
+            if dialect_name == "postgresql":
+                pg_tsq = _build_pg_tsquery(q_norm)
+                if pg_tsq is not None:
+                    conditions.append(
+                        text(
+                            "to_tsvector('simple', coalesce(directory_listings.search_text, ''))"
+                            " @@ to_tsquery('simple', :pg_tsq)"
+                        ).bindparams(pg_tsq=pg_tsq)
+                    )
+            elif dialect_name == "sqlite" and sqlite_fts5_enabled:
+                fts_q = _build_fts5_search_query(q_norm)
+                if fts_q is not None:
+                    fts_clauses.append(fts_q)
+            conditions.append(
+                text(
+                    "lower(directory_listings.search_text) LIKE :q_like ESCAPE '\\'"
+                ).bindparams(q_like=q_like)
+            )
+
+        if tag_norm:
+            if dialect_name == "postgresql":
+                conditions.append(
+                    text(
+                        "(directory_listings.tags_json::jsonb) @> "
+                        "CAST(:tag_json_array AS jsonb)"
+                    ).bindparams(tag_json_array=json.dumps([tag_norm]))
+                )
+            elif dialect_name == "sqlite":
+                if sqlite_fts5_enabled:
+                    fts_tag = _build_fts5_tag_query(tag_norm)
+                    if fts_tag is not None:
+                        fts_clauses.append(fts_tag)
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_each(directory_listings.tags_json) AS jt "
+                        "  WHERE jt.type = 'text' AND lower(jt.value) = :tag_norm"
+                        ")"
+                    ).bindparams(tag_norm=tag_norm)
+                )
+            else:
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_each(directory_listings.tags_json) AS jt "
+                        "  WHERE lower(jt.value) = :tag_norm"
+                        ")"
+                    ).bindparams(tag_norm=tag_norm)
+                )
+
+        if fts_clauses and include_sqlite_fts_in_where:
+            conditions.append(
+                text(
+                    "directory_listings.rowid IN ("
+                    "  SELECT rowid FROM directory_listings_fts "
+                    "  WHERE directory_listings_fts MATCH :fts_query"
+                    ")"
+                ).bindparams(fts_query=" AND ".join(fts_clauses))
+            )
+
+        if theme_norm:
+            theme_like = f"%{_escape_like(theme_norm)}%"
+            if dialect_name == "postgresql":
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_array_elements("
+                        "    CASE WHEN json_typeof(directory_listings.listed_rooms_json) = "
+                        "         'array' THEN directory_listings.listed_rooms_json "
+                        "         ELSE '[]'::json END"
+                        "  ) AS jr "
+                        "  WHERE json_typeof(jr) = 'object' "
+                        "    AND lower(btrim(coalesce("
+                        "      NULLIF(jr->>'theme', ''), "
+                        "      NULLIF(jr->>'theme_tag', ''), "
+                        "      NULLIF(jr->>'scene_id', ''), "
+                        "      ''"
+                        "    ))) LIKE :theme_like ESCAPE '\\'"
+                        ")"
+                    ).bindparams(theme_like=theme_like)
+                )
+            else:
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_each(directory_listings.listed_rooms_json) AS jr "
+                        "  WHERE jr.type = 'object' "
+                        "    AND lower(trim(coalesce("
+                        "      NULLIF(json_extract(jr.value, '$.theme'), ''), "
+                        "      NULLIF(json_extract(jr.value, '$.theme_tag'), ''), "
+                        "      NULLIF(json_extract(jr.value, '$.scene_id'), ''), "
+                        "      ''"
+                        "    ))) LIKE :theme_like ESCAPE '\\'"
+                        ")"
+                    ).bindparams(theme_like=theme_like)
+                )
+
+        if min_open_seats is not None:
+            # Indexed lower bound: no single room can exceed total open_seats.
+            conditions.append(DirectoryListing.open_seats >= min_open_seats)
+            if dialect_name == "postgresql":
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_array_elements("
+                        "    CASE WHEN json_typeof(directory_listings.listed_rooms_json) = "
+                        "         'array' THEN directory_listings.listed_rooms_json "
+                        "         ELSE '[]'::json END"
+                        "  ) AS jr "
+                        "  WHERE json_typeof(jr) = 'object' "
+                        "    AND CASE "
+                        "      WHEN json_typeof(jr->'max_occupants') = 'number' "
+                        "       AND json_typeof(jr->'occupant_count') = 'number' "
+                        "       AND (jr->>'max_occupants') ~ '^[0-9]+$' "
+                        "       AND (jr->>'occupant_count') ~ '^[0-9]+$' "
+                        "      THEN GREATEST(0, (jr->>'max_occupants')::int "
+                        "           - (jr->>'occupant_count')::int) "
+                        "      ELSE 0 END >= :min_open_seats"
+                        ")"
+                    ).bindparams(min_open_seats=min_open_seats)
+                )
+            else:
+                conditions.append(
+                    text(
+                        "EXISTS ("
+                        "  SELECT 1 FROM json_each(directory_listings.listed_rooms_json) AS jr "
+                        "  WHERE jr.type = 'object' "
+                        "    AND CASE "
+                        "      WHEN json_type(jr.value, '$.max_occupants') = 'integer' "
+                        "       AND json_type(jr.value, '$.occupant_count') = 'integer' "
+                        "       AND json_extract(jr.value, '$.max_occupants') >= 0 "
+                        "       AND json_extract(jr.value, '$.occupant_count') >= 0 "
+                        "      THEN max(0, json_extract(jr.value, '$.max_occupants') "
+                        "           - json_extract(jr.value, '$.occupant_count')) "
+                        "      ELSE 0 END >= :min_open_seats"
+                        ")"
+                    ).bindparams(min_open_seats=min_open_seats)
+                )
+
+        return conditions, fts_clauses
+
     @app.get("/api/v1/nexus/directory", response_model=DirectoryResponse, tags=["directory"])
     def get_directory(
         request: Request,
@@ -940,91 +2059,246 @@ def create_app(
         tag: str | None = Query(default=None, max_length=32),
         theme: str | None = Query(default=None, max_length=64),
         min_open_seats: int | None = Query(default=None, ge=0, le=1024),
-        limit: int = Query(default=100, ge=1, le=200),
+        has_open_seats: bool | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-    ) -> DirectoryResponse:
+    ) -> Response:
         _check_rate_limit(request, "directory", cfg.NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE)
         now = int(clock())
-        snap = snapshot_cache.get_directory(now)
-        if snap is None:
-            sf = _session_factory(request)
-            with sf() as session:
-                rows = list(
-                    session.scalars(
-                        select(DirectoryListing)
-                        .where(
-                            DirectoryListing.status == "active",
-                            DirectoryListing.expires_at > now,
-                        )
-                        .order_by(DirectoryListing.domain.asc())
-                    )
-                )
-            items = tuple(
-                _DirectorySnapshotItem(
-                    domain=row.domain,
-                    tags_lower=frozenset(t.lower() for t in (row.tags_json or ())),
-                    listed_rooms_json=tuple(row.listed_rooms_json or ()),
-                    linked_portals_json=tuple(row.linked_portals_json or ()),
-                    card_envelope_json=row.card_envelope_json,
-                    search_haystack=" ".join(
-                        [
-                            row.domain,
-                            row.community_name,
-                            row.description,
-                            " ".join(row.tags_json or ()),
-                        ]
-                    ).lower(),
-                    expires_at=row.expires_at,
-                )
-                for row in rows
-            )
-            all_edges = tuple(_compute_mutual_edges(items))
-            generated_at = format_utc_iso(now)
-            snapshot_cache.set_directory(items, all_edges, generated_at, now)
-        else:
-            items = snap.items
-            all_edges = snap.all_edges
-            generated_at = snap.generated_at
 
         q_norm = q.strip().lower() if q else ""
         tag_norm = tag.strip().lower() if tag else ""
         theme_norm = theme.strip().lower() if theme else ""
-        has_filters = bool(q_norm or tag_norm or theme_norm or min_open_seats is not None)
+        cache_key = (q_norm, tag_norm, theme_norm, min_open_seats, has_open_seats, limit, offset)
 
-        if not has_filters:
-            filtered = items
-            edges = list(all_edges)
-        else:
-            filtered_list: list[_DirectorySnapshotItem] = []
-            for item in items:
-                if q_norm and q_norm not in item.search_haystack:
-                    continue
-                if tag_norm and tag_norm not in item.tags_lower:
-                    continue
-                rooms = item.listed_rooms_json
-                if theme_norm and not any(
-                    theme_norm == _room_theme(r) or theme_norm in _room_theme(r)
-                    for r in rooms
-                    if isinstance(r, dict)
-                ):
-                    continue
-                if min_open_seats is not None and not any(
-                    _room_open_seats(r) >= min_open_seats for r in rooms if isinstance(r, dict)
-                ):
-                    continue
-                filtered_list.append(item)
-            filtered = tuple(filtered_list)
-            edges = _compute_mutual_edges(filtered)
+        cached = snapshot_cache.get_directory(now, cache_key)
+        if cached is not None:
+            return Response(content=cached.model_dump_json(), media_type="application/json")
 
-        total = len(filtered)
-        page = filtered[offset : offset + limit]
-        # Only return verified PQ-signed envelopes; zero private fields ever appear here.
-        cards = [item.card_envelope_json for item in page]
-        return DirectoryResponse(
-            cards=cards,
-            edges=edges,
-            total=total,
-            generated_at=generated_at,
+        sf = _session_factory(request)
+        sqlite_fts5_enabled = bool(getattr(request.app.state, "sqlite_fts5_enabled", False))
+        has_filters = bool(
+            q_norm
+            or tag_norm
+            or theme_norm
+            or min_open_seats is not None
+            or has_open_seats is not None
+        )
+
+        with sf() as session:
+            dialect_name = session.bind.dialect.name if session.bind is not None else ""
+            use_fts_driver = (
+                dialect_name == "sqlite" and sqlite_fts5_enabled and bool(q_norm or tag_norm)
+            )
+            conditions, fts_clauses = _build_directory_conditions(
+                now=now,
+                q_norm=q_norm,
+                tag_norm=tag_norm,
+                theme_norm=theme_norm,
+                min_open_seats=min_open_seats,
+                has_open_seats=has_open_seats,
+                dialect_name=dialect_name,
+                sqlite_fts5_enabled=sqlite_fts5_enabled,
+                include_sqlite_fts_in_where=not use_fts_driver,
+            )
+
+            fts_driver_sql: str | None = None
+            if use_fts_driver and fts_clauses:
+                fts_driver_sql = (
+                    "directory_listings_fts "
+                    "CROSS JOIN directory_listings "
+                    "ON directory_listings.rowid = directory_listings_fts.rowid"
+                )
+                conditions.insert(
+                    0,
+                    text("directory_listings_fts MATCH :drv_fts_query").bindparams(
+                        drv_fts_query=" AND ".join(fts_clauses)
+                    ),
+                )
+
+            if fts_driver_sql is not None:
+                total = int(
+                    _sqlite_cross_join_execute(
+                        session,
+                        select_expr="COUNT(*)",
+                        from_sql=fts_driver_sql,
+                        conditions=conditions,
+                    ).scalar()
+                    or 0
+                )
+            else:
+                total = int(
+                    session.scalar(
+                        select(func.count()).select_from(DirectoryListing).where(*conditions)
+                    )
+                    or 0
+                )
+
+            cards: list[dict[str, Any]] = []
+            page_domains: list[str] = []
+            if total > 0 and offset < total:
+                # Only fetch verified PQ-signed envelopes for the requested page slice.
+                if fts_driver_sql is not None:
+                    page_rows = _sqlite_cross_join_execute(
+                        session,
+                        select_expr=(
+                            "directory_listings.domain, "
+                            "directory_listings.card_envelope_json"
+                        ),
+                        from_sql=fts_driver_sql,
+                        conditions=conditions,
+                        order_by_sql="directory_listings.domain ASC",
+                        limit=limit,
+                        offset=offset,
+                    ).all()
+                    page_domains = [str(dom) for dom, _ in page_rows]
+                    cards = [_decode_json_dict(c) for _, c in page_rows]
+                else:
+                    page_rows = session.execute(
+                        select(
+                            DirectoryListing.domain,
+                            DirectoryListing.card_envelope_json,
+                        )
+                        .where(*conditions)
+                        .order_by(DirectoryListing.domain.asc())
+                        .offset(offset)
+                        .limit(limit)
+                    ).all()
+                    page_domains = [str(dom) for dom, _ in page_rows]
+                    cards = [c for _, c in page_rows]
+
+            edge_rows: Sequence[Any] = ()
+            if total > 0:
+                if total > 500:
+                    # For high-scale directories (>500 matching servers), scope edges
+                    # directly to the returned page slice to keep latency & payload bounded.
+                    if page_domains:
+                        page_domain_set = set(page_domains)
+                        raw_edge_rows = session.execute(
+                            select(
+                                DirectoryMutualEdge.source_domain,
+                                DirectoryMutualEdge.target_domain,
+                            )
+                            .where(DirectoryMutualEdge.source_domain.in_(page_domains))
+                            .order_by(
+                                DirectoryMutualEdge.source_domain.asc(),
+                                DirectoryMutualEdge.target_domain.asc(),
+                            )
+                        ).all()
+                        edge_rows = [
+                            (src, dst) for src, dst in raw_edge_rows if dst in page_domain_set
+                        ]
+                elif not has_filters:
+                    if dialect_name == "sqlite":
+                        edge_rows = _sqlite_cross_join_execute(
+                            session,
+                            select_expr=(
+                                "directory_mutual_edges.source_domain, "
+                                "directory_mutual_edges.target_domain"
+                            ),
+                            from_sql=(
+                                "directory_mutual_edges "
+                                "CROSS JOIN directory_listings AS src_dl "
+                                "  ON src_dl.domain = directory_mutual_edges.source_domain "
+                                "CROSS JOIN directory_listings AS dst_dl "
+                                "  ON dst_dl.domain = directory_mutual_edges.target_domain"
+                            ),
+                            conditions=[
+                                text("src_dl.status = 'active' AND src_dl.expires_at > :s_now")
+                                .bindparams(s_now=now),
+                                text("dst_dl.status = 'active' AND dst_dl.expires_at > :d_now")
+                                .bindparams(d_now=now),
+                            ],
+                            order_by_sql=(
+                                "directory_mutual_edges.source_domain ASC, "
+                                "directory_mutual_edges.target_domain ASC"
+                            ),
+                        ).all()
+                    else:
+                        src_listing = aliased(DirectoryListing)
+                        dst_listing = aliased(DirectoryListing)
+                        edge_rows = session.execute(
+                            select(
+                                DirectoryMutualEdge.source_domain,
+                                DirectoryMutualEdge.target_domain,
+                            )
+                            .join(
+                                src_listing,
+                                src_listing.domain == DirectoryMutualEdge.source_domain,
+                            )
+                            .join(
+                                dst_listing,
+                                dst_listing.domain == DirectoryMutualEdge.target_domain,
+                            )
+                            .where(
+                                src_listing.status == "active",
+                                src_listing.expires_at > now,
+                                dst_listing.status == "active",
+                                dst_listing.expires_at > now,
+                            )
+                            .order_by(
+                                DirectoryMutualEdge.source_domain.asc(),
+                                DirectoryMutualEdge.target_domain.asc(),
+                            )
+                        ).all()
+                else:
+                    if fts_driver_sql is not None:
+                        matched_domains = list(
+                            _sqlite_cross_join_execute(
+                                session,
+                                select_expr="directory_listings.domain",
+                                from_sql=fts_driver_sql,
+                                conditions=conditions,
+                            ).scalars()
+                        )
+                    else:
+                        matched_domains = list(
+                            session.scalars(
+                                select(DirectoryListing.domain).where(*conditions)
+                            )
+                        )
+                    if matched_domains:
+                        matched_set = set(matched_domains)
+                        raw_edge_rows = session.execute(
+                            select(
+                                DirectoryMutualEdge.source_domain,
+                                DirectoryMutualEdge.target_domain,
+                            )
+                            .where(DirectoryMutualEdge.source_domain.in_(matched_domains))
+                            .order_by(
+                                DirectoryMutualEdge.source_domain.asc(),
+                                DirectoryMutualEdge.target_domain.asc(),
+                            )
+                        ).all()
+                        edge_rows = [
+                            (src, dst) for src, dst in raw_edge_rows if dst in matched_set
+                        ]
+
+        generated_at = format_utc_iso(now)
+        payload = {
+            "cards": cards,
+            "edges": [{"source": src, "target": dst} for src, dst in edge_rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "generated_at": generated_at,
+        }
+        if cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS > 0:
+            edge_models = [
+                DirectoryEdge.model_construct(source=src, target=dst) for src, dst in edge_rows
+            ]
+            response_model = DirectoryResponse.model_construct(
+                cards=cards,
+                edges=edge_models,
+                total=total,
+                limit=limit,
+                offset=offset,
+                generated_at=generated_at,
+            )
+            snapshot_cache.set_directory(response_model, now, cache_key)
+        return Response(
+            content=json.dumps(payload, separators=(",", ":")),
+            media_type="application/json",
         )
 
     # ------------------------------------------------------------------
@@ -1039,11 +2313,26 @@ def create_app(
     def submit_telemetry(
         body: TelemetryPayload,
         request: Request,
+        x_campfire_domain: str | None = Header(default=None, alias="X-Campfire-Domain"),
     ) -> TelemetryAckResponse:
         _check_rate_limit(request, "telemetry", cfg.NEXUS_RATE_LIMIT_TELEMETRY_PER_MINUTE)
+        _check_daily_quota(request, "telemetry", cfg.telemetry_daily_quota_per_ip)
         now = int(clock())
+        # Optional X-Campfire-Domain is an unauthenticated hint: never persisted in
+        # telemetry_reports (zero-PII invariant) and checked under rate/daily quotas.
+        norm_domain: str | None = None
+        if x_campfire_domain is not None:
+            try:
+                norm_domain = normalize_card_domain(x_campfire_domain)
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"invalid_domain: {exc}",
+                ) from exc
         sf = _session_factory(request)
         with sf() as session:
+            if norm_domain is not None:
+                _require_active_listing(session, norm_domain, now)
             existing = session.scalar(
                 select(TelemetryReport).where(
                     TelemetryReport.install_hash == body.install_hash
@@ -1165,6 +2454,7 @@ def create_app(
         request: Request,
     ) -> AbuseReportResponse:
         _check_rate_limit(request, "report", cfg.NEXUS_RATE_LIMIT_REPORT_PER_MINUTE)
+        _check_daily_quota(request, "report", cfg.reports_daily_quota_per_ip)
         now = int(clock())
         try:
             norm_domain = normalize_card_domain(body.domain)
@@ -1176,6 +2466,7 @@ def create_app(
 
         sf = _session_factory(request)
         with sf() as session:
+            _require_active_listing(session, norm_domain, now)
             report = AbuseReport(
                 domain=norm_domain,
                 reason=body.reason.strip(),
@@ -1260,6 +2551,7 @@ def create_app(
             listing.status = "delisted"
             listing.delist_reason = body.reason.strip()
             listing.updated_at = now
+            _remove_mutual_edges_for_domain(session, norm_domain)
             session.commit()
             reason = listing.delist_reason
         ownership_cache.invalidate(norm_domain)
@@ -1303,6 +2595,8 @@ def create_app(
             listing.status = "active"
             listing.delist_reason = None
             listing.updated_at = now
+            session.flush()
+            _sync_mutual_edges_for_domain(session, norm_domain)
             session.commit()
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()

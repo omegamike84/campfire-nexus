@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     ForeignKey,
     Index,
     Integer,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -44,6 +46,11 @@ class DirectoryListing(Base):
     )
     linked_portals_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     card_envelope_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    migration_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_occupants: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
+    open_seats: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
+    search_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
     delist_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
     issued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -55,6 +62,52 @@ class DirectoryListing(Base):
 
     __table_args__ = (
         Index("ix_directory_listings_status_expires", "status", "expires_at"),
+        Index(
+            "ix_directory_listings_status_expires_open_seats",
+            "status",
+            "expires_at",
+            "open_seats",
+        ),
+        Index(
+            "ix_directory_listings_status_expires_total_occ",
+            "status",
+            "expires_at",
+            "total_occupants",
+        ),
+        Index(
+            "uq_directory_listings_community_id",
+            "community_id",
+            unique=True,
+            postgresql_where=text("community_id IS NOT NULL"),
+            sqlite_where=text("community_id IS NOT NULL"),
+        ),
+        CheckConstraint("migration_seq >= 0", name="ck_directory_listings_migration_seq_nonneg"),
+    )
+
+
+class DirectoryMutualEdge(Base):
+    """Incrementally maintained canonical mutual portal edge (source_domain < target_domain)."""
+
+    __tablename__ = "directory_mutual_edges"
+
+    source_domain: Mapped[str] = mapped_column(
+        String(253),
+        ForeignKey("directory_listings.domain", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+    target_domain: Mapped[str] = mapped_column(
+        String(253),
+        ForeignKey("directory_listings.domain", ondelete="CASCADE"),
+        primary_key=True,
+        index=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "source_domain < target_domain",
+            name="ck_directory_mutual_edges_ordered",
+        ),
     )
 
 
