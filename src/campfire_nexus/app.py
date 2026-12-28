@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -18,7 +19,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import create_engine, delete, event, func, inspect, select, text
 from sqlalchemy.engine import Engine
@@ -85,6 +86,8 @@ logger = logging.getLogger("campfire_nexus")
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TELEMETRY_WINDOW_SECONDS = 30 * 86400
 _ABUSE_REPORT_RETENTION_SECONDS = 90 * 86400
+_MAX_SIGNED_BODY_BYTES = 128 * 1024
+_BODY_LIMIT_PATHS = frozenset({"/api/v1/nexus/checkin", "/api/v1/nexus/migrate"})
 _OCCUPANCY_BUCKETS = ("0", "1-5", "6-15", "16-50", "51+")
 _HTML_CSP = (
     "default-src 'self'; "
@@ -333,12 +336,82 @@ def _create_db_engine(database_url: str) -> Engine:
     )
 
 
+class _MaxBodySizeMiddleware:
+    """Pure ASGI middleware capping request body size on pre-auth signed endpoints."""
+
+    def __init__(self, app: Any, *, paths: frozenset[str], max_bytes: int) -> None:
+        self.app = app
+        self.paths = paths
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") not in ("POST", "PUT", "PATCH")
+            or scope.get("path", "").rstrip("/") not in self.paths
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        for header_name, header_value in scope.get("headers", ()):
+            if header_name.lower() == b"content-length":
+                try:
+                    content_length = int(header_value.decode("latin-1").strip())
+                except ValueError:
+                    resp = JSONResponse(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        content={"detail": "invalid_content_length"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if content_length > self.max_bytes:
+                    resp = JSONResponse(
+                        status_code=413,
+                        content={"detail": "request_body_too_large"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > self.max_bytes:
+                resp = JSONResponse(
+                    status_code=413,
+                    content={"detail": "request_body_too_large"},
+                )
+                await resp(scope, receive, send)
+                return
+            if body:
+                chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        full_body = b"".join(chunks)
+        replayed = False
+
+        async def _replay_receive() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": full_body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, _replay_receive, send)
+
+
 def _ensure_phase15_columns(engine: Engine) -> None:
     """Lightweight schema upgrade for existing SQLite/PostgreSQL databases."""
     inspector = inspect(engine)
     if not inspector.has_table("directory_listings"):
         return
     existing_cols = {col["name"] for col in inspector.get_columns("directory_listings")}
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("directory_listings")}
     with engine.begin() as conn:
         if "community_id" not in existing_cols:
             conn.execute(text("ALTER TABLE directory_listings ADD COLUMN community_id VARCHAR(96)"))
@@ -353,6 +426,17 @@ def _ensure_phase15_columns(engine: Engine) -> None:
                 text(
                     "ALTER TABLE directory_listings "
                     "ADD COLUMN migration_seq INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+        if (
+            engine.dialect.name in ("sqlite", "postgresql")
+            and "uq_directory_listings_community_id" not in existing_indexes
+        ):
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_directory_listings_community_id "
+                    "ON directory_listings (community_id) "
+                    "WHERE community_id IS NOT NULL"
                 )
             )
 
@@ -496,6 +580,12 @@ def create_app(
         docs_url="/api/docs" if cfg.debug else None,
         redoc_url="/api/redoc" if cfg.debug else None,
         openapi_url="/api/openapi.json" if cfg.debug else None,
+    )
+
+    app.add_middleware(
+        _MaxBodySizeMiddleware,
+        paths=_BODY_LIMIT_PATHS,
+        max_bytes=_MAX_SIGNED_BODY_BYTES,
     )
 
     @app.middleware("http")
@@ -763,23 +853,29 @@ def create_app(
                             detail="community_id_mismatch",
                         )
                 if verified.community_id is not None:
-                    other = session.scalar(
-                        select(DirectoryListing).where(
-                            DirectoryListing.community_id == verified.community_id,
-                            DirectoryListing.domain != verified.domain,
+                    others = list(
+                        session.scalars(
+                            select(DirectoryListing)
+                            .where(
+                                DirectoryListing.community_id == verified.community_id,
+                                DirectoryListing.domain != verified.domain,
+                            )
+                            .order_by(
+                                DirectoryListing.created_at.asc(),
+                                DirectoryListing.domain.asc(),
+                            )
                         )
                     )
-                    if other is not None:
-                        if other.status == "delisted":
+                    if others:
+                        if any(other.status == "delisted" for other in others):
                             raise HTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
                                 detail="community_delisted",
                             )
-                        if other.status == "active" and other.expires_at > now:
-                            raise HTTPException(
-                                status_code=status.HTTP_409_CONFLICT,
-                                detail="community_id_already_registered",
-                            )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered",
+                        )
 
         await asyncio.to_thread(_check_preconditions)
 
@@ -839,23 +935,29 @@ def create_app(
                             detail="community_id_mismatch",
                         )
                 if verified.community_id is not None:
-                    other = session.scalar(
-                        select(DirectoryListing).where(
-                            DirectoryListing.community_id == verified.community_id,
-                            DirectoryListing.domain != verified.domain,
+                    others = list(
+                        session.scalars(
+                            select(DirectoryListing)
+                            .where(
+                                DirectoryListing.community_id == verified.community_id,
+                                DirectoryListing.domain != verified.domain,
+                            )
+                            .order_by(
+                                DirectoryListing.created_at.asc(),
+                                DirectoryListing.domain.asc(),
+                            )
                         )
                     )
-                    if other is not None:
-                        if other.status == "delisted":
+                    if others:
+                        if any(other.status == "delisted" for other in others):
                             raise HTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
                                 detail="community_delisted",
                             )
-                        if other.status == "active" and other.expires_at > now:
-                            raise HTTPException(
-                                status_code=status.HTTP_409_CONFLICT,
-                                detail="community_id_already_registered",
-                            )
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered",
+                        )
                 if listing is None:
                     listing = DirectoryListing(
                         domain=verified.domain,
@@ -882,7 +984,16 @@ def create_app(
                         updated_at=now,
                     )
                     session.add(listing)
-                    session.flush()
+                    try:
+                        session.flush()
+                    except IntegrityError as exc:
+                        session.rollback()
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_already_registered"
+                            if verified.community_id is not None
+                            else "listing_conflict",
+                        ) from exc
                 else:
                     listing.api_base_url = verified.api_base_url
                     listing.community_name = verified.community_name
@@ -957,7 +1068,7 @@ def create_app(
         request: Request,
         body: MigrationRequest,
     ) -> MigrationResponse:
-        _check_rate_limit(request, "checkin", cfg.NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE)
+        _check_rate_limit(request, "migrate", cfg.NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE)
         now = int(clock())
 
         try:
@@ -978,22 +1089,39 @@ def create_app(
 
         sf = _session_factory(request)
 
-        def _validate_migration_state(session: Session) -> DirectoryListing:
-            listing = session.scalar(
-                select(DirectoryListing).where(
-                    DirectoryListing.community_id == verified.community_id
+        def _validate_migration_state(
+            session: Session,
+            *,
+            for_update: bool = False,
+        ) -> DirectoryListing:
+            stmt = (
+                select(DirectoryListing)
+                .where(DirectoryListing.community_id == verified.community_id)
+                .order_by(
+                    DirectoryListing.migration_seq.desc(),
+                    DirectoryListing.updated_at.desc(),
+                    DirectoryListing.domain.asc(),
                 )
             )
-            if listing is None:
+            if for_update:
+                stmt = stmt.with_for_update()
+            matches = list(session.scalars(stmt))
+            if not matches:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="community_not_found",
                 )
-            if listing.status == "delisted":
+            if any(row.status == "delisted" for row in matches):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="community_delisted",
                 )
+            if len(matches) > 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="community_id_conflict",
+                )
+            listing = matches[0]
             if listing.status != "active":
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -1030,6 +1158,26 @@ def create_app(
         def _check_preconditions() -> None:
             with sf() as session:
                 _validate_migration_state(session)
+                if verified.new_domain != verified.old_domain and not cfg.NEXUS_SECRET_KEY.strip():
+                    has_contact = (
+                        session.scalar(
+                            select(AdminContactInternal.id).where(
+                                AdminContactInternal.domain == verified.old_domain
+                            )
+                        )
+                        is not None
+                    )
+                    if has_contact:
+                        logger.warning(
+                            "NEXUS_SECRET_KEY is missing; preserving admin contact and "
+                            "deferring migration %s -> %s",
+                            verified.old_domain,
+                            verified.new_domain,
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="contact_reencryption_unavailable",
+                        )
 
         await asyncio.to_thread(_check_preconditions)
 
@@ -1042,7 +1190,7 @@ def create_app(
 
         def _commit_migration() -> int:
             with sf() as session:
-                listing = _validate_migration_state(session)
+                listing = _validate_migration_state(session, for_update=True)
                 domain_changed = verified.new_domain != verified.old_domain
 
                 reencrypted_contact: tuple[bytes, bytes] | None = None
@@ -1053,28 +1201,64 @@ def create_app(
                         )
                     )
                     if contact_row is not None:
-                        if cfg.NEXUS_SECRET_KEY.strip():
-                            try:
-                                plain_contact = decrypt_admin_contact(
-                                    cfg.NEXUS_SECRET_KEY,
-                                    verified.old_domain,
-                                    contact_row.contact_ciphertext,
-                                    contact_row.contact_nonce,
-                                )
-                                reencrypted_contact = encrypt_admin_contact(
-                                    cfg.NEXUS_SECRET_KEY,
-                                    verified.new_domain,
-                                    plain_contact,
-                                )
-                            except NexusCryptoError:
-                                logger.warning(
-                                    "Could not re-encrypt admin contact during migration %s -> %s",
-                                    verified.old_domain,
-                                    verified.new_domain,
-                                )
+                        if not cfg.NEXUS_SECRET_KEY.strip():
+                            logger.warning(
+                                "NEXUS_SECRET_KEY is missing; preserving admin contact and "
+                                "deferring migration %s -> %s",
+                                verified.old_domain,
+                                verified.new_domain,
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="contact_reencryption_unavailable",
+                            )
+                        try:
+                            plain_contact = decrypt_admin_contact(
+                                cfg.NEXUS_SECRET_KEY,
+                                verified.old_domain,
+                                contact_row.contact_ciphertext,
+                                contact_row.contact_nonce,
+                            )
+                            reencrypted_contact = encrypt_admin_contact(
+                                cfg.NEXUS_SECRET_KEY,
+                                verified.new_domain,
+                                plain_contact,
+                            )
+                        except NexusCryptoError as exc:
+                            logger.warning(
+                                "Could not re-encrypt admin contact during migration %s -> %s; "
+                                "preserving existing contact row",
+                                verified.old_domain,
+                                verified.new_domain,
+                            )
+                            raise HTTPException(
+                                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="contact_reencryption_unavailable",
+                            ) from exc
                         # Remove FK child row before updating parent domain (SQLite FK safety).
                         session.delete(contact_row)
                         session.flush()
+
+                old_envelope = dict(listing.card_envelope_json or {})
+                migrated_card = dict(old_envelope.get("card") or {})
+                migrated_card["domain"] = verified.new_domain
+                migrated_card["api_base_url"] = verified.new_api_base_url
+                migrated_card["server_sig_public_key"] = base64.b64encode(
+                    verified.new_server_sig_public_key
+                ).decode("ascii")
+                migrated_card["server_sig_fingerprint_sha384"] = (
+                    verified.new_server_sig_fingerprint_sha384
+                )
+                migrated_card["community_id"] = verified.community_id
+                if domain_changed:
+                    public_link = migrated_card.get("public_link")
+                    if isinstance(public_link, str):
+                        pl_host = (urlsplit(public_link).hostname or "").strip().lower().rstrip(".")
+                        if pl_host == verified.old_domain or pl_host.endswith(
+                            f".{verified.old_domain}"
+                        ):
+                            migrated_card["public_link"] = None
+                            listing.public_link = None
 
                 listing.domain = verified.new_domain
                 listing.api_base_url = verified.new_api_base_url
@@ -1082,6 +1266,13 @@ def create_app(
                 listing.server_sig_fingerprint_sha384 = (
                     verified.new_server_sig_fingerprint_sha384
                 )
+                listing.card_envelope_json = {
+                    "card": migrated_card,
+                    "signature": None,
+                    "migrated_from": verified.old_domain,
+                    "awaiting_checkin": True,
+                    "migration_seq": verified.monotonic_seq,
+                }
                 listing.migration_seq = verified.monotonic_seq
                 listing.verified_at = now
                 listing.updated_at = now

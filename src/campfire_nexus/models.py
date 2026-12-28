@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     ForeignKey,
     Index,
     Integer,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -57,6 +59,14 @@ class DirectoryListing(Base):
 
     __table_args__ = (
         Index("ix_directory_listings_status_expires", "status", "expires_at"),
+        Index(
+            "uq_directory_listings_community_id",
+            "community_id",
+            unique=True,
+            postgresql_where=text("community_id IS NOT NULL"),
+            sqlite_where=text("community_id IS NOT NULL"),
+        ),
+        CheckConstraint("migration_seq >= 0", name="ck_directory_listings_migration_seq_nonneg"),
     )
 
 

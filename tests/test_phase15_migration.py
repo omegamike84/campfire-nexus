@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from campfire_nexus.app import create_app
 from campfire_nexus.config import NexusSettings
@@ -224,6 +225,7 @@ def nexus_env(tmp_path: Path):
             NEXUS_ADMIN_TOKEN=TEST_ADMIN_TOKEN,
             NEXUS_AUTO_CREATE_TABLES=True,
             NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE=1000,
+            NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE=1000,
             NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE=1000,
             NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE=100,
             NEXUS_SNAPSHOT_CACHE_TTL_SECONDS=60.0,
@@ -952,3 +954,376 @@ def test_legacy_sqlite_schema_upgrade_adds_phase15_columns(tmp_path: Path) -> No
     conn.close()
     assert "community_id" in cols
     assert "migration_seq" in cols
+
+    conn = sqlite3.connect(str(db_path))
+    indexes = {row[1] for row in conn.execute("PRAGMA index_list(directory_listings)")}
+    conn.close()
+    assert "uq_directory_listings_community_id" in indexes
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 Wave 15.3 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_post_expiry_community_id_hijack_rejected(nexus_env) -> None:
+    client, _app, origin, clock = nexus_env
+    original = _make_identity()
+    attacker = _make_identity()
+    stewards = _make_stewards(2)
+    cid = compute_community_id(2, [s["fp"] for s in stewards])
+
+    assert (
+        _checkin(
+            client,
+            origin,
+            domain="original.example",
+            identity=original,
+            now=clock.now,
+            community_id=cid,
+        ).status_code
+        == 200
+    )
+
+    # Advance past the card's 1h TTL so the original listing is expired in DB.
+    clock.now += 7200
+    hijack = _checkin(
+        client,
+        origin,
+        domain="squatter.example",
+        identity=attacker,
+        now=clock.now,
+        community_id=cid,
+    )
+    assert hijack.status_code == 409
+    assert "community_id_already_registered" in hijack.json()["detail"]
+
+
+def test_oversized_checkin_and_migrate_bodies_return_413(nexus_env) -> None:
+    client, _app, _origin, _clock = nexus_env
+    oversized = b'{"pad":"' + (b"a" * (128 * 1024 + 64)) + b'"}'
+
+    for path in ("/api/v1/nexus/migrate", "/api/v1/nexus/checkin"):
+        resp = client.post(
+            path,
+            content=oversized,
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 413, path
+        assert resp.json()["detail"] == "request_body_too_large"
+        assert resp.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_oversized_chunked_migrate_body_without_content_length_returns_413(nexus_env) -> None:
+    client, _app, _origin, _clock = nexus_env
+
+    def _chunks():
+        yield b'{"pad":"'
+        for _ in range(9):
+            yield b"x" * (16 * 1024)
+        yield b'"}'
+
+    resp = client.post(
+        "/api/v1/nexus/migrate",
+        content=_chunks(),
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert resp.json()["detail"] == "request_body_too_large"
+
+
+def test_migrate_uses_dedicated_rate_limit_bucket(tmp_path: Path) -> None:
+    db_path = tmp_path / "ratelimit.db"
+    clock = _MutableClock(int(time.time()))
+    origin = _StubInfoClient()
+    app = create_app(
+        settings=NexusSettings(
+            NEXUS_ENVIRONMENT="test",
+            NEXUS_DATABASE_URL=f"sqlite:///{db_path}",
+            NEXUS_SECRET_KEY=TEST_SECRET_KEY,
+            NEXUS_ADMIN_TOKEN=TEST_ADMIN_TOKEN,
+            NEXUS_AUTO_CREATE_TABLES=True,
+            NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE=10,
+            NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE=2,
+        ),
+        http_client=origin,
+        now_fn=clock,
+    )
+    server = _make_identity()
+    with TestClient(app) as client:
+        dummy_body = {"cert_payload": {}, "stewards": [], "quorum_sigs": []}
+        assert client.post("/api/v1/nexus/migrate", json=dummy_body).status_code == 400
+        assert client.post("/api/v1/nexus/migrate", json=dummy_body).status_code == 400
+        assert client.post("/api/v1/nexus/migrate", json=dummy_body).status_code == 429
+
+        # Exhausting "migrate" bucket must NOT block "/checkin".
+        resp = _checkin(
+            client,
+            origin,
+            domain="checkin-ok.example",
+            identity=server,
+            now=clock.now,
+        )
+        assert resp.status_code == 200
+
+
+def test_contact_preserved_when_secret_key_empty_or_wrong(tmp_path: Path) -> None:
+    db_path = tmp_path / "contact_preserve.db"
+    clock = _MutableClock(int(time.time()))
+    origin = _StubInfoClient()
+    old_server = _make_identity()
+    new_server = _make_identity()
+    stewards = _make_stewards(2)
+    cid = compute_community_id(2, [s["fp"] for s in stewards])
+
+    app_with_key = create_app(
+        settings=NexusSettings(
+            NEXUS_ENVIRONMENT="test",
+            NEXUS_DATABASE_URL=f"sqlite:///{db_path}",
+            NEXUS_SECRET_KEY=TEST_SECRET_KEY,
+            NEXUS_ADMIN_TOKEN=TEST_ADMIN_TOKEN,
+            NEXUS_AUTO_CREATE_TABLES=True,
+            NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE=100,
+            NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE=100,
+        ),
+        http_client=origin,
+        now_fn=clock,
+    )
+    with TestClient(app_with_key) as client:
+        assert (
+            _checkin(
+                client,
+                origin,
+                domain="keep-contact.example",
+                identity=old_server,
+                now=clock.now,
+                community_id=cid,
+                admin_contact="steward@keep-contact.example",
+            ).status_code
+            == 200
+        )
+
+    origin.register_origin(
+        "https://moved-contact.example",
+        home_domain="moved-contact.example",
+        server_sig_pub_b64=new_server["pub_b64"],
+    )
+    mig_req = _build_migration_request(
+        community_id=cid,
+        threshold=2,
+        stewards=stewards,
+        signers=stewards,
+        old_domain="keep-contact.example",
+        new_domain="moved-contact.example",
+        new_server=new_server,
+        monotonic_seq=1,
+        issued_at=format_utc_iso(clock.now),
+    )
+
+    for bad_key in ("", "wrong-secret-key-that-fails-aes-gcm-decryption!"):
+        app_bad_key = create_app(
+            settings=NexusSettings(
+                NEXUS_ENVIRONMENT="test",
+                NEXUS_DATABASE_URL=f"sqlite:///{db_path}",
+                NEXUS_SECRET_KEY=bad_key,
+                NEXUS_ADMIN_TOKEN=TEST_ADMIN_TOKEN,
+                NEXUS_AUTO_CREATE_TABLES=False,
+                NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE=100,
+            ),
+            http_client=origin,
+            now_fn=clock,
+        )
+        with TestClient(app_bad_key) as client:
+            resp = client.post("/api/v1/nexus/migrate", json=mig_req)
+            assert resp.status_code == 503
+            assert resp.json()["detail"] == "contact_reencryption_unavailable"
+
+            with app_bad_key.state.session_factory() as session:
+                contact_row = session.scalar(
+                    select(AdminContactInternal).where(
+                        AdminContactInternal.domain == "keep-contact.example"
+                    )
+                )
+                assert contact_row is not None
+                assert (
+                    decrypt_admin_contact(
+                        TEST_SECRET_KEY,
+                        "keep-contact.example",
+                        contact_row.contact_ciphertext,
+                        contact_row.contact_nonce,
+                    )
+                    == "steward@keep-contact.example"
+                )
+
+
+def test_migration_cert_rejects_seq_overflow_excess_sigs_and_long_reason() -> None:
+    stewards = _make_stewards(2)
+    new_server = _make_identity()
+    cid = compute_community_id(2, [s["fp"] for s in stewards])
+    now = int(time.time())
+
+    overflow_req = _build_migration_request(
+        community_id=cid,
+        threshold=2,
+        stewards=stewards,
+        signers=stewards,
+        old_domain="one.example",
+        new_domain="two.example",
+        new_server=new_server,
+        monotonic_seq=2_147_483_648,
+        issued_at=now,
+    )
+    with pytest.raises(CardVerificationError, match="monotonic_seq"):
+        verify_migration_certificate(
+            overflow_req["cert_payload"],
+            overflow_req["stewards"],
+            overflow_req["quorum_sigs"],
+            now=now,
+        )
+
+    long_reason_req = _build_migration_request(
+        community_id=cid,
+        threshold=2,
+        stewards=stewards,
+        signers=stewards,
+        old_domain="one.example",
+        new_domain="two.example",
+        new_server=new_server,
+        monotonic_seq=1,
+        issued_at=now,
+        reason="r" * 257,
+    )
+    with pytest.raises(CardVerificationError, match="reason"):
+        verify_migration_certificate(
+            long_reason_req["cert_payload"],
+            long_reason_req["stewards"],
+            long_reason_req["quorum_sigs"],
+            now=now,
+        )
+
+    too_many_sigs_req = _build_migration_request(
+        community_id=cid,
+        threshold=2,
+        stewards=stewards,
+        signers=stewards,
+        old_domain="one.example",
+        new_domain="two.example",
+        new_server=new_server,
+        monotonic_seq=1,
+        issued_at=now,
+    )
+    sample_sig = too_many_sigs_req["quorum_sigs"][0]["signature"]
+    too_many_sigs_req["quorum_sigs"] = [
+        {"steward_fp": stewards[0]["fp"], "signature": sample_sig}
+        for _ in range(17)
+    ]
+    with pytest.raises(CardVerificationError, match="quorum_sigs"):
+        verify_migration_certificate(
+            too_many_sigs_req["cert_payload"],
+            too_many_sigs_req["stewards"],
+            too_many_sigs_req["quorum_sigs"],
+            now=now,
+        )
+
+
+def test_migrated_directory_response_does_not_serve_stale_domain_or_key(nexus_env) -> None:
+    client, _app, origin, clock = nexus_env
+    old_server = _make_identity()
+    new_server = _make_identity()
+    stewards = _make_stewards(2)
+    cid = compute_community_id(2, [s["fp"] for s in stewards])
+
+    origin.register_origin(
+        "https://old-dir.example",
+        home_domain="old-dir.example",
+        server_sig_pub_b64=old_server["pub_b64"],
+    )
+    card, sig_b64 = _build_signed_card(
+        domain="old-dir.example",
+        identity=old_server,
+        now=clock.now,
+        community_id=cid,
+    )
+    card["public_link"] = "https://old-dir.example/join"
+    sig_b64 = base64.b64encode(
+        server_pqc.sig_sign(
+            old_server["priv"],
+            canonical_json_compact(card),
+            domain_prefix=SERVER_CARD_SIG_DOMAIN,
+        )
+    ).decode("ascii")
+    assert (
+        client.post("/api/v1/nexus/checkin", json={"card": card, "signature": sig_b64}).status_code
+        == 200
+    )
+
+    origin.register_origin(
+        "https://new-dir.example",
+        home_domain="new-dir.example",
+        server_sig_pub_b64=new_server["pub_b64"],
+    )
+    clock.now += 10
+    mig_req = _build_migration_request(
+        community_id=cid,
+        threshold=2,
+        stewards=stewards,
+        signers=stewards,
+        old_domain="old-dir.example",
+        new_domain="new-dir.example",
+        new_server=new_server,
+        monotonic_seq=1,
+        issued_at=format_utc_iso(clock.now),
+    )
+    assert client.post("/api/v1/nexus/migrate", json=mig_req).status_code == 200
+
+    dir_resp = client.get("/api/v1/nexus/directory")
+    assert dir_resp.status_code == 200
+    cards = dir_resp.json()["cards"]
+    assert len(cards) == 1
+    env = cards[0]
+    assert env["migrated_from"] == "old-dir.example"
+    assert env["awaiting_checkin"] is True
+    assert env["migration_seq"] == 1
+    assert env["signature"] is None
+    card_out = env["card"]
+    assert card_out["domain"] == "new-dir.example"
+    assert card_out["api_base_url"] == "https://new-dir.example"
+    assert card_out["server_sig_public_key"] == new_server["pub_b64"]
+    assert card_out["server_sig_fingerprint_sha384"] == new_server["fp"]
+    assert card_out["public_link"] is None
+    assert old_server["pub_b64"] not in json.dumps(card_out)
+    assert old_server["fp"] not in json.dumps(card_out)
+
+
+def test_migration_seq_nonnegative_check_constraint(nexus_env) -> None:
+    _client, app, _origin, clock = nexus_env
+    server = _make_identity()
+    with app.state.session_factory() as session:
+        session.add(
+            DirectoryListing(
+                domain="negseq.example",
+                api_base_url="https://negseq.example",
+                community_name="NegSeq",
+                description="",
+                tags_json=[],
+                public_link=None,
+                require_invite=True,
+                server_sig_public_key=server["pub"],
+                server_sig_fingerprint_sha384=server["fp"],
+                listed_rooms_json=[],
+                linked_portals_json=[],
+                card_envelope_json={},
+                community_id=None,
+                migration_seq=-1,
+                status="active",
+                delist_reason=None,
+                issued_at=clock.now,
+                expires_at=clock.now + 3600,
+                verified_at=clock.now,
+                last_checkin_at=clock.now,
+                created_at=clock.now,
+                updated_at=clock.now,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()

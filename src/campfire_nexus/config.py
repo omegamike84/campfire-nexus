@@ -84,6 +84,7 @@ class NexusSettings(BaseSettings):
     NEXUS_TRUSTED_PROXY_CIDRS: str = ""
     NEXUS_AUTO_CREATE_TABLES: bool = False
     NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE: int = Field(default=30, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_MIGRATE_PER_MINUTE: int = Field(default=10, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_TELEMETRY_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_DIRECTORY_PER_MINUTE: int = Field(default=120, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_TELEMETRY_SUMMARY_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)

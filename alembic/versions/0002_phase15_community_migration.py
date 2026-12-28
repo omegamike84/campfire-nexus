@@ -25,10 +25,27 @@ def upgrade() -> None:
             sa.Column("migration_seq", sa.Integer(), nullable=False, server_default="0")
         )
         batch_op.create_index("ix_directory_listings_community_id", ["community_id"])
+        batch_op.create_check_constraint(
+            "ck_directory_listings_migration_seq_nonneg",
+            "migration_seq >= 0",
+        )
+    op.create_index(
+        "uq_directory_listings_community_id",
+        "directory_listings",
+        ["community_id"],
+        unique=True,
+        postgresql_where=sa.text("community_id IS NOT NULL"),
+        sqlite_where=sa.text("community_id IS NOT NULL"),
+    )
 
 
 def downgrade() -> None:
+    op.drop_index("uq_directory_listings_community_id", table_name="directory_listings")
     with op.batch_alter_table("directory_listings") as batch_op:
+        batch_op.drop_constraint(
+            "ck_directory_listings_migration_seq_nonneg",
+            type_="check",
+        )
         batch_op.drop_index("ix_directory_listings_community_id")
         batch_op.drop_column("migration_seq")
         batch_op.drop_column("community_id")

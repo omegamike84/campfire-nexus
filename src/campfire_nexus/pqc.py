@@ -68,6 +68,7 @@ MAX_COMMUNITY_NAME_LEN: Final[int] = 120
 MAX_DESCRIPTION_LEN: Final[int] = 500
 MAX_COMMUNITY_STEWARDS: Final[int] = 16
 MAX_MIGRATION_REASON_LEN: Final[int] = 256
+MAX_MIGRATION_SEQ: Final[int] = 2_147_483_647
 _REQUIRED_MIGRATION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
     {
         "community_id",
@@ -893,8 +894,10 @@ def verify_migration_certificate(
     monotonic_seq = _validate_int_field(
         cert_payload["monotonic_seq"], "cert_payload.monotonic_seq"
     )
-    if monotonic_seq < 1:
-        raise CardVerificationError("cert_payload.monotonic_seq must be >= 1")
+    if not (1 <= monotonic_seq <= MAX_MIGRATION_SEQ):
+        raise CardVerificationError(
+            f"cert_payload.monotonic_seq must be in 1..{MAX_MIGRATION_SEQ}"
+        )
 
     threshold = _validate_int_field(cert_payload["threshold"], "cert_payload.threshold")
     if not (1 <= threshold <= MAX_COMMUNITY_STEWARDS):
@@ -958,8 +961,13 @@ def verify_migration_certificate(
             "cert_payload.community_id does not match threshold and stewards"
         )
 
-    if not isinstance(quorum_sigs, list) or not quorum_sigs:
-        raise CardVerificationError("quorum_sigs must be a non-empty list")
+    if (
+        not isinstance(quorum_sigs, list)
+        or not (1 <= len(quorum_sigs) <= MAX_COMMUNITY_STEWARDS)
+    ):
+        raise CardVerificationError(
+            f"quorum_sigs must be a list of 1..{MAX_COMMUNITY_STEWARDS} signature entries"
+        )
 
     signing_bytes = canonical_json_utf8(cert_payload)
     seen_signers: set[str] = set()
