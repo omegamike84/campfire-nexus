@@ -44,6 +44,8 @@ class DirectoryListing(Base):
     )
     linked_portals_json: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     card_envelope_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    migration_seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
     delist_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
     issued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

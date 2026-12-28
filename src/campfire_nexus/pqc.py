@@ -18,6 +18,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -42,6 +43,8 @@ from campfire_nexus.ssrf import (
 PQC_SUITE_VERSION: Final[str] = "mlkem768-mldsa65-aes256gcm-v1"
 SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 UNLIST_PROOF_SIG_DOMAIN: Final[bytes] = b"campfire-nexus-unlist-v1|"
+COMMUNITY_ROOT_DOMAIN: Final[bytes] = b"campfire-community-root-v1|"
+COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1|"
 NEXUS_CONTACT_INFO: Final[bytes] = b"campfire-nexus-contact-v1"
 NEXUS_CONTACT_HKDF_SALT: Final[bytes] = b"campfire-nexus-v1"
 
@@ -63,6 +66,22 @@ MAX_LINKED_PORTALS: Final[int] = 64
 MAX_PUBLIC_LINK_LEN: Final[int] = 512
 MAX_COMMUNITY_NAME_LEN: Final[int] = 120
 MAX_DESCRIPTION_LEN: Final[int] = 500
+MAX_COMMUNITY_STEWARDS: Final[int] = 16
+MAX_MIGRATION_REASON_LEN: Final[int] = 256
+_REQUIRED_MIGRATION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "community_id",
+        "issued_at",
+        "monotonic_seq",
+        "new_api_base_url",
+        "new_domain",
+        "new_server_sig_fp",
+        "new_server_sig_pub",
+        "old_domain",
+        "reason",
+        "threshold",
+    }
+)
 
 _TAG_RE = re.compile(r"^[a-z0-9-]{1,24}$")
 _HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
@@ -265,6 +284,16 @@ def canonical_json_compact(payload: dict[str, Any]) -> bytes:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+    ).encode("utf-8")
+
+
+def canonical_json_utf8(payload: Any) -> bytes:
+    """Produce canonical deterministic UTF-8 JSON bytes for Phase 15 community crypto."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
 
 
@@ -528,6 +557,7 @@ class VerifiedServerCard:
     expires_at: int
     card: dict[str, Any]
     signature_b64: str
+    community_id: str | None = None
 
 
 def verify_server_card_envelope(
@@ -627,6 +657,15 @@ def verify_server_card_envelope(
 
     linked_portals = _extract_peer_domains(card.get("linked_portals", []))
 
+    raw_community_id = card.get("community_id")
+    community_id: str | None = None
+    if raw_community_id is not None:
+        if not isinstance(raw_community_id, str) or not _HEX96_RE.fullmatch(raw_community_id):
+            raise CardVerificationError(
+                "card.community_id must be a 96-char lowercase hex string"
+            )
+        community_id = raw_community_id
+
     issued_dt = _parse_utc_iso(card.get("issued_at"), "card.issued_at")
     expires_dt = _parse_utc_iso(card.get("expires_at"), "card.expires_at")
     current_ts = int(time.time()) if now is None else int(now)
@@ -665,6 +704,7 @@ def verify_server_card_envelope(
         expires_at=expires_at,
         card=card,
         signature_b64=signature_b64,
+        community_id=community_id,
     )
 
 
@@ -714,3 +754,263 @@ def verify_unlist_proof(
     ):
         raise CardVerificationError("Invalid Hybrid Ed25519+ML-DSA-65 unlist proof signature")
     return norm_domain, nonce, ts
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 Community Root Identity & M-of-N Domain Migration Verification
+# ---------------------------------------------------------------------------
+
+
+def compute_community_id(threshold: int, stewards: Sequence[str]) -> str:
+    """Compute canonical SHA-384 community_id from M-of-N steward SHA-384 fingerprints."""
+    thresh = _validate_int_field(threshold, "threshold")
+    if isinstance(stewards, (str, bytes)) or not isinstance(stewards, Sequence):
+        raise CardVerificationError("stewards must be a sequence of 96-char hex fingerprints")
+    fps: list[str] = []
+    seen: set[str] = set()
+    for fp in stewards:
+        if not isinstance(fp, str) or not _HEX96_RE.fullmatch(fp):
+            raise CardVerificationError(
+                "Each steward fingerprint must be a 96-char lowercase hex string"
+            )
+        if fp in seen:
+            raise CardVerificationError("Duplicate steward fingerprint in community root")
+        seen.add(fp)
+        fps.append(fp)
+    if not (1 <= thresh <= len(fps) <= MAX_COMMUNITY_STEWARDS):
+        raise CardVerificationError(
+            f"threshold and steward count must satisfy 1 <= threshold <= N <= "
+            f"{MAX_COMMUNITY_STEWARDS}"
+        )
+    sorted_fps = sorted(fps)
+    root_bytes = COMMUNITY_ROOT_DOMAIN + canonical_json_utf8(
+        {"steward_fingerprints": sorted_fps, "threshold": thresh}
+    )
+    return hashlib.sha384(root_bytes).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedMigrationCertificate:
+    community_id: str
+    old_domain: str
+    new_domain: str
+    new_api_base_url: str
+    new_server_sig_public_key: bytes
+    new_server_sig_fingerprint_sha384: str
+    monotonic_seq: int
+    threshold: int
+    issued_at: int
+    reason: str
+    payload: dict[str, Any]
+    steward_fingerprints: tuple[str, ...]
+    verified_signers: tuple[str, ...]
+
+
+def verify_migration_certificate(
+    cert_payload: Any,
+    stewards: Any,
+    quorum_sigs: Any,
+    *,
+    allowlist: tuple[str, ...] = (),
+    max_clock_skew_seconds: int = 300,
+    now: int | None = None,
+) -> VerifiedMigrationCertificate:
+    """Verify an M-of-N Hybrid Ed25519+ML-DSA-65 DomainMigrationCertificate."""
+    if not isinstance(cert_payload, dict):
+        raise CardVerificationError("cert_payload must be a JSON object")
+
+    missing = _REQUIRED_MIGRATION_PAYLOAD_KEYS - cert_payload.keys()
+    if missing:
+        raise CardVerificationError(
+            f"cert_payload missing required fields: {', '.join(sorted(missing))}"
+        )
+    extra = cert_payload.keys() - _REQUIRED_MIGRATION_PAYLOAD_KEYS
+    if extra:
+        raise CardVerificationError(
+            f"cert_payload has unexpected fields: {', '.join(sorted(extra))}"
+        )
+
+    community_id = cert_payload["community_id"]
+    if not isinstance(community_id, str) or not _HEX96_RE.fullmatch(community_id):
+        raise CardVerificationError(
+            "cert_payload.community_id must be a 96-char lowercase hex string"
+        )
+
+    old_domain = cert_payload["old_domain"]
+    if (
+        not isinstance(old_domain, str)
+        or old_domain != old_domain.lower()
+        or not _DOMAIN_RE.fullmatch(old_domain)
+    ):
+        raise CardVerificationError("cert_payload.old_domain must be a valid lowercase hostname")
+
+    new_domain = cert_payload["new_domain"]
+    if (
+        not isinstance(new_domain, str)
+        or new_domain != new_domain.lower()
+        or not _DOMAIN_RE.fullmatch(new_domain)
+    ):
+        raise CardVerificationError("cert_payload.new_domain must be a valid lowercase hostname")
+
+    raw_api_url = cert_payload["new_api_base_url"]
+    if not isinstance(raw_api_url, str) or not raw_api_url.strip():
+        raise CardVerificationError("cert_payload.new_api_base_url must be a non-empty URL string")
+    try:
+        normalized_api_url, _ = validate_and_resolve_callback_url(
+            raw_api_url,
+            allowlist=allowlist,
+            resolve_dns=False,
+            allow_query=False,
+        )
+    except SsrfValidationError as exc:
+        raise CardVerificationError(f"cert_payload.new_api_base_url rejected: {exc}") from exc
+
+    parsed_api = urlsplit(normalized_api_url)
+    if parsed_api.query or parsed_api.fragment:
+        raise CardVerificationError(
+            "cert_payload.new_api_base_url must not contain query or fragment"
+        )
+    api_host = normalize_hostname(parsed_api.hostname or "")
+    if api_host != new_domain and not api_host.endswith(f".{new_domain}"):
+        raise CardVerificationError(
+            "cert_payload.new_api_base_url host must match new_domain or be a subdomain of it"
+        )
+
+    new_pub_bytes = decode_b64_exact(
+        cert_payload["new_server_sig_pub"],
+        HYBRID_SIG_PUB_LEN,
+        "cert_payload.new_server_sig_pub",
+    )
+    new_fp = cert_payload["new_server_sig_fp"]
+    if not isinstance(new_fp, str) or not _HEX96_RE.fullmatch(new_fp):
+        raise CardVerificationError(
+            "cert_payload.new_server_sig_fp must be a 96-char lowercase hex string"
+        )
+    computed_new_fp = sig_fingerprint_sha384(new_pub_bytes).hex()
+    if not hmac.compare_digest(computed_new_fp, new_fp):
+        raise CardVerificationError("cert_payload.new_server_sig_fp mismatch")
+
+    monotonic_seq = _validate_int_field(
+        cert_payload["monotonic_seq"], "cert_payload.monotonic_seq"
+    )
+    if monotonic_seq < 1:
+        raise CardVerificationError("cert_payload.monotonic_seq must be >= 1")
+
+    threshold = _validate_int_field(cert_payload["threshold"], "cert_payload.threshold")
+    if not (1 <= threshold <= MAX_COMMUNITY_STEWARDS):
+        raise CardVerificationError(
+            f"cert_payload.threshold must be in 1..{MAX_COMMUNITY_STEWARDS}"
+        )
+
+    reason = cert_payload["reason"]
+    if not isinstance(reason, str) or len(reason) > MAX_MIGRATION_REASON_LEN:
+        raise CardVerificationError(
+            f"cert_payload.reason must be a string <= {MAX_MIGRATION_REASON_LEN} characters"
+        )
+
+    raw_issued_at = cert_payload["issued_at"]
+    if isinstance(raw_issued_at, bool):
+        raise CardVerificationError(
+            "cert_payload.issued_at must be a UTC ISO-8601 string or epoch int"
+        )
+    if isinstance(raw_issued_at, int):
+        if raw_issued_at <= 0:
+            raise CardVerificationError("cert_payload.issued_at must be positive")
+        issued_at = raw_issued_at
+        issued_dt = datetime.fromtimestamp(issued_at, tz=UTC)
+    else:
+        issued_dt = _parse_utc_iso(raw_issued_at, "cert_payload.issued_at")
+        issued_at = int(issued_dt.timestamp())
+
+    current_ts = int(time.time()) if now is None else int(now)
+    ref_now = datetime.fromtimestamp(current_ts, tz=UTC)
+    if issued_dt > ref_now + timedelta(seconds=max_clock_skew_seconds):
+        raise CardVerificationError("cert_payload.issued_at is too far in the future")
+
+    if not isinstance(stewards, list) or not (1 <= len(stewards) <= MAX_COMMUNITY_STEWARDS):
+        raise CardVerificationError(
+            f"stewards must be a list of 1..{MAX_COMMUNITY_STEWARDS} steward entries"
+        )
+    steward_map: dict[str, bytes] = {}
+    for entry in stewards:
+        if not isinstance(entry, dict):
+            raise CardVerificationError("Each entry in stewards must be an object")
+        st_fp = entry.get("steward_sig_fp")
+        if not isinstance(st_fp, str) or not _HEX96_RE.fullmatch(st_fp):
+            raise CardVerificationError(
+                "stewards.steward_sig_fp must be a 96-char lowercase hex string"
+            )
+        if st_fp in steward_map:
+            raise CardVerificationError("Duplicate steward_sig_fp in stewards")
+        st_pub = decode_b64_exact(
+            entry.get("steward_sig_pub"),
+            HYBRID_SIG_PUB_LEN,
+            "stewards.steward_sig_pub",
+        )
+        computed_st_fp = sig_fingerprint_sha384(st_pub).hex()
+        if not hmac.compare_digest(computed_st_fp, st_fp):
+            raise CardVerificationError("stewards.steward_sig_fp mismatch with steward_sig_pub")
+        steward_map[st_fp] = st_pub
+
+    expected_community_id = compute_community_id(threshold, list(steward_map.keys()))
+    if not hmac.compare_digest(expected_community_id, community_id):
+        raise CardVerificationError(
+            "cert_payload.community_id does not match threshold and stewards"
+        )
+
+    if not isinstance(quorum_sigs, list) or not quorum_sigs:
+        raise CardVerificationError("quorum_sigs must be a non-empty list")
+
+    signing_bytes = canonical_json_utf8(cert_payload)
+    seen_signers: set[str] = set()
+    verified_signers: list[str] = []
+    for entry in quorum_sigs:
+        if not isinstance(entry, dict):
+            raise CardVerificationError("Each entry in quorum_sigs must be an object")
+        signer_fp = entry.get("steward_fp")
+        if not isinstance(signer_fp, str) or not _HEX96_RE.fullmatch(signer_fp):
+            raise CardVerificationError(
+                "quorum_sigs.steward_fp must be a 96-char lowercase hex string"
+            )
+        if signer_fp in seen_signers:
+            raise CardVerificationError("Duplicate steward_fp in quorum_sigs")
+        st_pub = steward_map.get(signer_fp)
+        if st_pub is None:
+            raise CardVerificationError("quorum_sigs contains unknown steward_fp")
+        sig_bytes = decode_b64_exact(
+            entry.get("signature"),
+            HYBRID_SIG_LEN,
+            "quorum_sigs.signature",
+        )
+        if not sig_verify(
+            st_pub,
+            signing_bytes,
+            sig_bytes,
+            domain_prefix=COMMUNITY_MIGRATION_SIG_DOMAIN,
+        ):
+            raise CardVerificationError(
+                "Invalid Hybrid Ed25519+ML-DSA-65 migration certificate signature"
+            )
+        seen_signers.add(signer_fp)
+        verified_signers.append(signer_fp)
+
+    if len(verified_signers) < threshold:
+        raise CardVerificationError(
+            f"Insufficient quorum signatures: got {len(verified_signers)}, require {threshold}"
+        )
+
+    return VerifiedMigrationCertificate(
+        community_id=community_id,
+        old_domain=old_domain,
+        new_domain=new_domain,
+        new_api_base_url=normalized_api_url.rstrip("/"),
+        new_server_sig_public_key=new_pub_bytes,
+        new_server_sig_fingerprint_sha384=computed_new_fp,
+        monotonic_seq=monotonic_seq,
+        threshold=threshold,
+        issued_at=issued_at,
+        reason=reason,
+        payload=cert_payload,
+        steward_fingerprints=tuple(sorted(steward_map.keys())),
+        verified_signers=tuple(verified_signers),
+    )

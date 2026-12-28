@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, delete, event, func, select, text
+from sqlalchemy import create_engine, delete, event, func, inspect, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -45,6 +45,7 @@ from campfire_nexus.pqc import (
     encrypt_admin_contact,
     format_utc_iso,
     normalize_card_domain,
+    verify_migration_certificate,
     verify_server_card_envelope,
     verify_unlist_proof,
 )
@@ -65,6 +66,8 @@ from campfire_nexus.schemas import (
     CheckinResponse,
     DirectoryEdge,
     DirectoryResponse,
+    MigrationRequest,
+    MigrationResponse,
     TelemetryAckResponse,
     TelemetryPayload,
     TelemetrySummaryResponse,
@@ -330,6 +333,30 @@ def _create_db_engine(database_url: str) -> Engine:
     )
 
 
+def _ensure_phase15_columns(engine: Engine) -> None:
+    """Lightweight schema upgrade for existing SQLite/PostgreSQL databases."""
+    inspector = inspect(engine)
+    if not inspector.has_table("directory_listings"):
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns("directory_listings")}
+    with engine.begin() as conn:
+        if "community_id" not in existing_cols:
+            conn.execute(text("ALTER TABLE directory_listings ADD COLUMN community_id VARCHAR(96)"))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_directory_listings_community_id "
+                    "ON directory_listings (community_id)"
+                )
+            )
+        if "migration_seq" not in existing_cols:
+            conn.execute(
+                text(
+                    "ALTER TABLE directory_listings "
+                    "ADD COLUMN migration_seq INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+
+
 def _room_theme(room: dict[str, Any]) -> str:
     raw = room.get("theme") or room.get("theme_tag") or room.get("scene_id") or ""
     return str(raw).strip().lower()
@@ -427,6 +454,7 @@ def create_app(
         session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
         if cfg.NEXUS_AUTO_CREATE_TABLES:
             Base.metadata.create_all(engine)
+            _ensure_phase15_columns(engine)
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.settings = cfg
@@ -550,6 +578,93 @@ def create_app(
     def _session_factory(request: Request) -> sessionmaker[Session]:
         return request.app.state.session_factory
 
+    async def _verify_origin_ownership(
+        *,
+        domain: str,
+        api_base_url: str,
+        expected_sig_pub: bytes,
+    ) -> None:
+        """SSRF-hardened domain ownership callback to ``/api/v1/info``."""
+        info_url = f"{api_base_url}/api/v1/info"
+        try:
+            resp = await callback_client.get(
+                info_url,
+                headers={"Accept": "application/json"},
+                allowlist=cfg.allowlist_tuple,
+                timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+            )
+        except NexusTransportError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"ownership_callback_failed: {exc}",
+            ) from exc
+
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"ownership_callback_http_{resp.status_code}",
+            )
+
+        try:
+            info = json.loads(resp.content.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="ownership_callback_invalid_json",
+            ) from exc
+
+        if not isinstance(info, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="ownership_callback_invalid_json",
+            )
+
+        if info.get("federation_enabled") is not True:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="federation_disabled_on_origin",
+            )
+
+        raw_home_domain = info.get("home_domain")
+        if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_missing_home_domain",
+            )
+        try:
+            origin_home_domain = normalize_card_domain(raw_home_domain)
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_invalid_home_domain",
+            ) from exc
+
+        card_host_only = domain.split(":", 1)[0]
+        if origin_home_domain != domain and origin_home_domain != card_host_only:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_home_domain_mismatch",
+            )
+
+        try:
+            origin_pub_bytes = decode_b64_exact(
+                info.get("server_sig_public_key"),
+                HYBRID_SIG_PUB_LEN,
+                "origin.server_sig_public_key",
+            )
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_invalid_sig_public_key",
+            ) from exc
+
+        if not hmac.compare_digest(origin_pub_bytes, expected_sig_pub):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="origin_sig_public_key_mismatch",
+            )
+
     # ------------------------------------------------------------------
     # Public Health & Web Directory UI
     # ------------------------------------------------------------------
@@ -639,6 +754,32 @@ def create_app(
                             status_code=status.HTTP_409_CONFLICT,
                             detail="stale_server_card",
                         )
+                    if (
+                        existing.community_id is not None
+                        and existing.community_id != verified.community_id
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_mismatch",
+                        )
+                if verified.community_id is not None:
+                    other = session.scalar(
+                        select(DirectoryListing).where(
+                            DirectoryListing.community_id == verified.community_id,
+                            DirectoryListing.domain != verified.domain,
+                        )
+                    )
+                    if other is not None:
+                        if other.status == "delisted":
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="community_delisted",
+                            )
+                        if other.status == "active" and other.expires_at > now:
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="community_id_already_registered",
+                            )
 
         await asyncio.to_thread(_check_preconditions)
 
@@ -651,86 +792,11 @@ def create_app(
             now,
         )
         if not callback_verified:
-            # SSRF-hardened domain ownership callback to /api/v1/info
-            info_url = f"{verified.api_base_url}/api/v1/info"
-            try:
-                resp = await callback_client.get(
-                    info_url,
-                    headers={"Accept": "application/json"},
-                    allowlist=cfg.allowlist_tuple,
-                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
-                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
-                )
-            except NexusTransportError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"ownership_callback_failed: {exc}",
-                ) from exc
-
-            if resp.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"ownership_callback_http_{resp.status_code}",
-                )
-
-            try:
-                info = json.loads(resp.content.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="ownership_callback_invalid_json",
-                ) from exc
-
-            if not isinstance(info, dict):
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="ownership_callback_invalid_json",
-                )
-
-            if info.get("federation_enabled") is not True:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="federation_disabled_on_origin",
-                )
-
-            raw_home_domain = info.get("home_domain")
-            if not isinstance(raw_home_domain, str) or not raw_home_domain.strip():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_missing_home_domain",
-                )
-            try:
-                origin_home_domain = normalize_card_domain(raw_home_domain)
-            except CardVerificationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_invalid_home_domain",
-                ) from exc
-
-            card_host_only = verified.domain.split(":", 1)[0]
-            if origin_home_domain != verified.domain and origin_home_domain != card_host_only:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_home_domain_mismatch",
-                )
-
-            try:
-                origin_pub_bytes = decode_b64_exact(
-                    info.get("server_sig_public_key"),
-                    HYBRID_SIG_PUB_LEN,
-                    "origin.server_sig_public_key",
-                )
-            except CardVerificationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_invalid_sig_public_key",
-                ) from exc
-
-            if not hmac.compare_digest(origin_pub_bytes, verified.server_sig_public_key):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="origin_sig_public_key_mismatch",
-                )
+            await _verify_origin_ownership(
+                domain=verified.domain,
+                api_base_url=verified.api_base_url,
+                expected_sig_pub=verified.server_sig_public_key,
+            )
 
         contact_stored = False
         encrypted_contact: tuple[bytes, bytes] | None = None
@@ -764,6 +830,32 @@ def create_app(
                             status_code=status.HTTP_409_CONFLICT,
                             detail="stale_server_card",
                         )
+                    if (
+                        listing.community_id is not None
+                        and listing.community_id != verified.community_id
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="community_id_mismatch",
+                        )
+                if verified.community_id is not None:
+                    other = session.scalar(
+                        select(DirectoryListing).where(
+                            DirectoryListing.community_id == verified.community_id,
+                            DirectoryListing.domain != verified.domain,
+                        )
+                    )
+                    if other is not None:
+                        if other.status == "delisted":
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="community_delisted",
+                            )
+                        if other.status == "active" and other.expires_at > now:
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="community_id_already_registered",
+                            )
                 if listing is None:
                     listing = DirectoryListing(
                         domain=verified.domain,
@@ -778,6 +870,8 @@ def create_app(
                         listed_rooms_json=verified.listed_rooms,
                         linked_portals_json=list(verified.linked_portals),
                         card_envelope_json=envelope_payload,
+                        community_id=verified.community_id,
+                        migration_seq=0,
                         status="active",
                         delist_reason=None,
                         issued_at=verified.issued_at,
@@ -801,6 +895,8 @@ def create_app(
                     listing.listed_rooms_json = verified.listed_rooms
                     listing.linked_portals_json = list(verified.linked_portals)
                     listing.card_envelope_json = envelope_payload
+                    if verified.community_id is not None:
+                        listing.community_id = verified.community_id
                     listing.issued_at = verified.issued_at
                     listing.expires_at = verified.expires_at
                     listing.verified_at = now
@@ -853,6 +949,201 @@ def create_app(
             expires_at=format_utc_iso(verified.expires_at),
             verified_at=now,
             admin_contact_stored=contact_stored,
+            community_id=verified.community_id,
+        )
+
+    @app.post("/api/v1/nexus/migrate", response_model=MigrationResponse, tags=["directory"])
+    async def migrate_community(
+        request: Request,
+        body: MigrationRequest,
+    ) -> MigrationResponse:
+        _check_rate_limit(request, "checkin", cfg.NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE)
+        now = int(clock())
+
+        try:
+            verified = await asyncio.to_thread(
+                verify_migration_certificate,
+                body.cert_payload,
+                body.stewards,
+                body.quorum_sigs,
+                allowlist=cfg.allowlist_tuple,
+                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                now=now,
+            )
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"invalid_migration_certificate: {exc}",
+            ) from exc
+
+        sf = _session_factory(request)
+
+        def _validate_migration_state(session: Session) -> DirectoryListing:
+            listing = session.scalar(
+                select(DirectoryListing).where(
+                    DirectoryListing.community_id == verified.community_id
+                )
+            )
+            if listing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="community_not_found",
+                )
+            if listing.status == "delisted":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="community_delisted",
+                )
+            if listing.status != "active":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="community_not_active",
+                )
+            if verified.monotonic_seq <= listing.migration_seq:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="stale_migration_seq",
+                )
+            if verified.old_domain != listing.domain:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="old_domain_mismatch",
+                )
+            if verified.new_domain != verified.old_domain:
+                target = session.scalar(
+                    select(DirectoryListing).where(
+                        DirectoryListing.domain == verified.new_domain
+                    )
+                )
+                if target is not None:
+                    if target.status == "delisted":
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="target_domain_delisted",
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="target_domain_already_occupied",
+                    )
+            return listing
+
+        def _check_preconditions() -> None:
+            with sf() as session:
+                _validate_migration_state(session)
+
+        await asyncio.to_thread(_check_preconditions)
+
+        # Always actively probe the new origin to prove domain & key ownership.
+        await _verify_origin_ownership(
+            domain=verified.new_domain,
+            api_base_url=verified.new_api_base_url,
+            expected_sig_pub=verified.new_server_sig_public_key,
+        )
+
+        def _commit_migration() -> int:
+            with sf() as session:
+                listing = _validate_migration_state(session)
+                domain_changed = verified.new_domain != verified.old_domain
+
+                reencrypted_contact: tuple[bytes, bytes] | None = None
+                if domain_changed:
+                    contact_row = session.scalar(
+                        select(AdminContactInternal).where(
+                            AdminContactInternal.domain == verified.old_domain
+                        )
+                    )
+                    if contact_row is not None:
+                        if cfg.NEXUS_SECRET_KEY.strip():
+                            try:
+                                plain_contact = decrypt_admin_contact(
+                                    cfg.NEXUS_SECRET_KEY,
+                                    verified.old_domain,
+                                    contact_row.contact_ciphertext,
+                                    contact_row.contact_nonce,
+                                )
+                                reencrypted_contact = encrypt_admin_contact(
+                                    cfg.NEXUS_SECRET_KEY,
+                                    verified.new_domain,
+                                    plain_contact,
+                                )
+                            except NexusCryptoError:
+                                logger.warning(
+                                    "Could not re-encrypt admin contact during migration %s -> %s",
+                                    verified.old_domain,
+                                    verified.new_domain,
+                                )
+                        # Remove FK child row before updating parent domain (SQLite FK safety).
+                        session.delete(contact_row)
+                        session.flush()
+
+                listing.domain = verified.new_domain
+                listing.api_base_url = verified.new_api_base_url
+                listing.server_sig_public_key = verified.new_server_sig_public_key
+                listing.server_sig_fingerprint_sha384 = (
+                    verified.new_server_sig_fingerprint_sha384
+                )
+                listing.migration_seq = verified.monotonic_seq
+                listing.verified_at = now
+                listing.updated_at = now
+
+                try:
+                    session.flush()
+                except IntegrityError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="target_domain_already_occupied",
+                    ) from exc
+
+                if domain_changed and reencrypted_contact is not None:
+                    ct, nonce = reencrypted_contact
+                    session.add(
+                        AdminContactInternal(
+                            domain=verified.new_domain,
+                            contact_ciphertext=ct,
+                            contact_nonce=nonce,
+                            updated_at=now,
+                        )
+                    )
+
+                updated_portal_refs = 0
+                if domain_changed:
+                    other_active = session.scalars(
+                        select(DirectoryListing).where(
+                            DirectoryListing.status == "active",
+                            DirectoryListing.id != listing.id,
+                        )
+                    ).all()
+                    for other in other_active:
+                        portals = list(other.linked_portals_json or ())
+                        if verified.old_domain in portals:
+                            new_portals: list[str] = []
+                            seen_p: set[str] = set()
+                            for peer in portals:
+                                mapped = (
+                                    verified.new_domain if peer == verified.old_domain else peer
+                                )
+                                if mapped not in seen_p:
+                                    seen_p.add(mapped)
+                                    new_portals.append(mapped)
+                            other.linked_portals_json = new_portals
+                            other.updated_at = now
+                            updated_portal_refs += 1
+
+                session.commit()
+                return updated_portal_refs
+
+        updated_portal_refs = await asyncio.to_thread(_commit_migration)
+        ownership_cache.invalidate(verified.old_domain)
+        ownership_cache.invalidate(verified.new_domain)
+        snapshot_cache.invalidate_all()
+        return MigrationResponse(
+            community_id=verified.community_id,
+            old_domain=verified.old_domain,
+            new_domain=verified.new_domain,
+            new_api_base_url=verified.new_api_base_url,
+            migration_seq=verified.monotonic_seq,
+            updated_portal_refs=updated_portal_refs,
         )
 
     @app.delete(
