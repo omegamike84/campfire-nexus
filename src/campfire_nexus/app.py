@@ -415,7 +415,8 @@ def create_app(
     clock = now_fn if now_fn is not None else (lambda: int(time.time()))
     rate_limiter = SlidingWindowRateLimiter()
     daily_rate_limiter = SlidingWindowRateLimiter(
-        now_fn=(lambda: float(clock())) if now_fn is not None else None
+        max_keys=65_536,
+        now_fn=(lambda: float(clock())) if now_fn is not None else None,
     )
     snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
     ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
@@ -1080,6 +1081,8 @@ def create_app(
         _check_rate_limit(request, "telemetry", cfg.NEXUS_RATE_LIMIT_TELEMETRY_PER_MINUTE)
         _check_daily_quota(request, "telemetry", cfg.telemetry_daily_quota_per_ip)
         now = int(clock())
+        # Optional X-Campfire-Domain is an unauthenticated hint: never persisted in
+        # telemetry_reports (zero-PII invariant) and checked under rate/daily quotas.
         norm_domain: str | None = None
         if x_campfire_domain is not None:
             try:

@@ -71,7 +71,9 @@ _DOMAIN_RE = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
 _ALLOWED_ROOM_TYPES: Final[frozenset[str]] = frozenset({"text", "video", "campfire"})
-_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset({"federated_public", "federated_allowlist"})
+_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset(
+    {"federated_public", "federated_allowlist", "peered_only", "open_guests"}
+)
 _REQUIRED_ROOM_KEYS: Final[frozenset[str]] = frozenset(
     {
         "channel_id",
@@ -434,7 +436,8 @@ def _validate_listed_rooms(raw_rooms: Any) -> list[dict[str, Any]]:
             raise CardVerificationError("listed_rooms.theme_tag must be a string or null")
         if room["federation_access"] not in _ALLOWED_FED_ACCESS:
             raise CardVerificationError(
-                "listed_rooms.federation_access must be federated_public or federated_allowlist"
+                "listed_rooms.federation_access must be federated_public, "
+                "federated_allowlist, peered_only, or open_guests"
             )
         occ = room["occupant_count"]
         max_occ = room["max_occupants"]
@@ -572,8 +575,10 @@ def verify_server_card_envelope(
     if parsed_api.query:
         raise CardVerificationError("card.api_base_url must not contain query parameters")
     api_host = normalize_hostname(parsed_api.hostname or "")
-    if api_host != domain:
-        raise CardVerificationError("card.api_base_url host must match card.domain")
+    if api_host != domain and not api_host.endswith(f".{domain}"):
+        raise CardVerificationError(
+            "card.api_base_url host must match card.domain or be a subdomain of it"
+        )
 
     community_name = card.get("community_name")
     if not isinstance(community_name, str) or not community_name.strip():

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import ipaddress
+import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,7 +19,21 @@ from sqlalchemy.orm import sessionmaker
 from campfire_nexus.app import create_app
 from campfire_nexus.config import NexusSettings
 from campfire_nexus.models import DirectoryListing, TelemetryReport
+from campfire_nexus.pqc import (
+    SERVER_CARD_SIG_DOMAIN,
+    CardVerificationError,
+    canonical_json_compact,
+    format_utc_iso,
+    verify_server_card_envelope,
+)
+from campfire_nexus.rate_limit import extract_client_key
 from campfire_nexus.transport import NexusHttpResponse
+
+_SERVER_SRC = Path(__file__).resolve().parents[2] / "campfire-server" / "src"
+if str(_SERVER_SRC) not in sys.path:
+    sys.path.insert(0, str(_SERVER_SRC))
+
+from campfire_server import pqc as server_pqc  # noqa: E402
 
 TEST_SECRET_KEY = "nexus-test-secret-key-at-least-32-bytes-long!"
 TEST_ADMIN_TOKEN = "nexus-test-admin-token-at-least-24-bytes!"
@@ -384,3 +402,177 @@ def test_directory_pagination_500_plus_nodes(tmp_path: Path):
         assert client.get("/api/v1/nexus/directory?limit=0").status_code == 422
         assert client.get("/api/v1/nexus/directory?limit=501").status_code == 422
         assert client.get("/api/v1/nexus/directory?offset=-1").status_code == 422
+
+
+def _sign_card(
+    *,
+    domain: str,
+    api_base_url: str,
+    federation_access: str,
+    now: int,
+) -> tuple[dict[str, Any], str]:
+    kp = server_pqc.sig_keygen()
+    pub_b64 = base64.b64encode(kp.public_key).decode("ascii")
+    fp_hex = server_pqc.sig_fingerprint_sha384(kp.public_key).hex()
+    card: dict[str, Any] = {
+        "schema_version": 1,
+        "domain": domain,
+        "api_base_url": api_base_url,
+        "community_name": "Phase 14 Camp",
+        "description": "Audit remediation test card.",
+        "tags": ["cozy"],
+        "public_link": None,
+        "require_invite": True,
+        "server_sig_public_key": pub_b64,
+        "server_sig_fingerprint_sha384": fp_hex,
+        "listed_rooms": [
+            {
+                "channel_id": "01950000-0000-7000-8000-000000000099",
+                "name": "Firepit",
+                "type": "campfire",
+                "scene_id": "forest_camp_v1",
+                "theme_tag": "forest_camp_v1",
+                "federation_access": federation_access,
+                "occupant_count": 2,
+                "max_occupants": 12,
+            }
+        ],
+        "linked_portals": [],
+        "issued_at": format_utc_iso(now),
+        "expires_at": format_utc_iso(now + 3600),
+    }
+    sig_bytes = server_pqc.sig_sign(
+        kp.private_key,
+        canonical_json_compact(card),
+        domain_prefix=SERVER_CARD_SIG_DOMAIN,
+    )
+    return card, base64.b64encode(sig_bytes).decode("ascii")
+
+
+def test_ipv6_slash64_bucketing_and_daily_quota(tmp_path: Path):
+    class _FakeHeaders:
+        def __init__(self, xff: list[str] | None = None) -> None:
+            self._xff = xff or []
+
+        def getlist(self, name: str) -> list[str]:
+            return self._xff if name.lower() == "x-forwarded-for" else []
+
+    def _req(peer: str, xff: list[str] | None = None) -> Any:
+        return SimpleNamespace(client=SimpleNamespace(host=peer), headers=_FakeHeaders(xff))
+
+    trusted = (ipaddress.ip_network("10.0.0.0/8"),)
+    # Direct IPv6 peer bucketed by /64
+    assert extract_client_key(_req("2001:db8:abcd:0012::1")) == "2001:db8:abcd:12::/64"
+    assert extract_client_key(_req("2001:db8:abcd:0012:ffff::99")) == "2001:db8:abcd:12::/64"
+    assert extract_client_key(_req("2001:db8:abcd:0013::1")) == "2001:db8:abcd:13::/64"
+    # Trusted proxy X-Forwarded-For IPv6 also bucketed by /64
+    assert (
+        extract_client_key(
+            _req("10.0.0.2", ["2001:db8:1111:2222::abcd"]),
+            trusted_proxy_cidrs=trusted,
+        )
+        == "2001:db8:1111:2222::/64"
+    )
+    # IPv4-mapped IPv6 still unwraps to IPv4 (not bucketed as /64)
+    assert extract_client_key(_req("::ffff:203.0.113.7")) == "203.0.113.7"
+
+    # End-to-end daily quota shares bucket across /64 interface-ID rotation
+    app, _ = _make_nexus(
+        tmp_path,
+        telemetry_daily_quota_per_ip=2,
+        NEXUS_TRUSTED_PROXY_CIDRS="10.0.0.0/8",
+    )
+    with TestClient(app, client=("10.0.0.2", 50000)) as client:
+        assert app.state.daily_rate_limiter is not app.state.rate_limiter
+        assert app.state.daily_rate_limiter._max_keys == 65_536
+
+        r1 = client.post(
+            "/api/v1/nexus/telemetry",
+            json=_telemetry_payload(1),
+            headers={"X-Forwarded-For": "2001:db8:cafe:0001::1"},
+        )
+        r2 = client.post(
+            "/api/v1/nexus/telemetry",
+            json=_telemetry_payload(2),
+            headers={"X-Forwarded-For": "2001:db8:cafe:0001:aaaa:bbbb::2"},
+        )
+        r3 = client.post(
+            "/api/v1/nexus/telemetry",
+            json=_telemetry_payload(3),
+            headers={"X-Forwarded-For": "2001:db8:cafe:0001:dead:beef::3"},
+        )
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert r3.status_code == 429
+        assert r3.json()["detail"] == "daily_quota_exceeded"
+
+        # Different /64 prefix gets an independent quota bucket
+        r_other = client.post(
+            "/api/v1/nexus/telemetry",
+            json=_telemetry_payload(4),
+            headers={"X-Forwarded-For": "2001:db8:cafe:0002::1"},
+        )
+        assert r_other.status_code == 200
+
+
+@pytest.mark.parametrize("fed_access", ["peered_only", "open_guests"])
+def test_server_card_allows_peered_only_and_open_guests(fed_access: str):
+    now = int(time.time())
+    card, sig = _sign_card(
+        domain="camp.example",
+        api_base_url="https://camp.example",
+        federation_access=fed_access,
+        now=now,
+    )
+    verified = verify_server_card_envelope(card, sig, now=now)
+    assert verified.listed_rooms[0]["federation_access"] == fed_access
+
+
+def test_server_card_rejects_local_only_federation_access():
+    now = int(time.time())
+    card, sig = _sign_card(
+        domain="camp.example",
+        api_base_url="https://camp.example",
+        federation_access="local_only",
+        now=now,
+    )
+    with pytest.raises(CardVerificationError, match="federation_access"):
+        verify_server_card_envelope(card, sig, now=now)
+
+
+@pytest.mark.parametrize(
+    "api_base_url",
+    [
+        "https://api.camp.example",
+        "https://node1.eu.camp.example",
+    ],
+)
+def test_server_card_allows_delegated_subdomain_api_base_url(api_base_url: str):
+    now = int(time.time())
+    card, sig = _sign_card(
+        domain="camp.example",
+        api_base_url=api_base_url,
+        federation_access="federated_public",
+        now=now,
+    )
+    verified = verify_server_card_envelope(card, sig, now=now)
+    assert verified.api_base_url == api_base_url
+
+
+@pytest.mark.parametrize(
+    "bad_api_base_url",
+    [
+        "https://evil-camp.example",
+        "https://other.example",
+    ],
+)
+def test_server_card_rejects_unrelated_or_lookalike_api_base_url(bad_api_base_url: str):
+    now = int(time.time())
+    card, sig = _sign_card(
+        domain="camp.example",
+        api_base_url=bad_api_base_url,
+        federation_access="federated_public",
+        now=now,
+    )
+    with pytest.raises(CardVerificationError, match="api_base_url host"):
+        verify_server_card_envelope(card, sig, now=now)

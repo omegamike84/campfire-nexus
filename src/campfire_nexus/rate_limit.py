@@ -107,6 +107,14 @@ def _is_trusted_proxy(ip: IPAddress, trusted_networks: tuple[IPNetwork, ...]) ->
     return any(ip.version == net.version and ip in net for net in trusted_networks)
 
 
+def _format_client_key(ip: IPAddress) -> str:
+    if isinstance(ip, ipaddress.IPv6Address):
+        # Bucket IPv6 addresses by /64 prefix to prevent trivial rotation across interface IDs.
+        # IPv4-mapped IPv6 addresses are already unwrapped to IPv4Address by _parse_ip.
+        return str(ipaddress.IPv6Network((ip, 64), strict=False))
+    return str(ip)
+
+
 def extract_client_key(
     request: Request,
     *,
@@ -115,10 +123,11 @@ def extract_client_key(
 ) -> str:
     """Return a bounded client identifier for rate limiting without storing IPs.
 
-    ``X-Forwarded-For`` is ignored unless ``request.client.host`` falls inside an
-    explicitly configured ``trusted_proxy_cidrs`` entry. When trusted, walks hops
-    from right to left and returns the first (rightmost) non-trusted-proxy IP so
-    client-supplied leftmost entries cannot spoof rate-limit buckets.
+    IPv6 addresses are bucketed by ``/64`` network prefix to prevent quota bypass via
+    interface-ID rotation. ``X-Forwarded-For`` is ignored unless ``request.client.host``
+    falls inside an explicitly configured ``trusted_proxy_cidrs`` entry. When trusted,
+    walks hops from right to left and returns the first (rightmost) non-trusted-proxy IP
+    so client-supplied leftmost entries cannot spoof rate-limit buckets.
     """
     del trust_proxy_headers  # Legacy flag; explicit trusted_proxy_cidrs is required.
     peer_raw = request.client.host if (request.client and request.client.host) else ""
@@ -138,7 +147,7 @@ def extract_client_key(
                 hop_ip = _parse_ip(candidate)
                 if hop_ip is None:
                     # Malformed hop stops rightward trust walk; fall back to peer IP.
-                    return str(peer_ip)
+                    return _format_client_key(peer_ip)
                 if not _is_trusted_proxy(hop_ip, trusted_proxy_cidrs):
-                    return str(hop_ip)
-    return str(peer_ip)
+                    return _format_client_key(hop_ip)
+    return _format_client_key(peer_ip)
