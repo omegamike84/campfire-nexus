@@ -26,7 +26,10 @@ from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -45,15 +48,23 @@ SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 UNLIST_PROOF_SIG_DOMAIN: Final[bytes] = b"campfire-nexus-unlist-v1|"
 COMMUNITY_ROOT_DOMAIN: Final[bytes] = b"campfire-community-root-v1|"
 COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1|"
+CONSTELLATION_VOUCHER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-voucher-v1|"
+CONSTELLATION_ROSTER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-roster-v1|"
+CONSTELLATION_MESH_SYNC_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-mesh-sync-v1|"
+CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-locator-v1|"
+NEXUS_IDENTITY_INFO: Final[bytes] = b"campfire-nexus-identity-v1"
 NEXUS_CONTACT_INFO: Final[bytes] = b"campfire-nexus-contact-v1"
 NEXUS_CONTACT_HKDF_SALT: Final[bytes] = b"campfire-nexus-v1"
 
 ED25519_PUB_LEN: Final[int] = 32
+ED25519_PRIV_LEN: Final[int] = 32
 ED25519_SIG_LEN: Final[int] = 64
 MLDSA65_PUB_LEN: Final[int] = 1952
+MLDSA65_PRIV_LEN: Final[int] = 4032
 MLDSA65_SIG_LEN: Final[int] = 3309
 
 HYBRID_SIG_PUB_LEN: Final[int] = ED25519_PUB_LEN + MLDSA65_PUB_LEN  # 1984 B
+HYBRID_SIG_PRIV_LEN: Final[int] = ED25519_PRIV_LEN + MLDSA65_PRIV_LEN  # 4064 B
 HYBRID_SIG_LEN: Final[int] = ED25519_SIG_LEN + MLDSA65_SIG_LEN  # 3373 B
 
 AES256GCM_KEY_LEN: Final[int] = 32
@@ -179,6 +190,16 @@ class _OpenSslVerifyBackend:
         lib.EVP_PKEY_free.argtypes = [c_void_p]
         lib.EVP_PKEY_free.restype = None
 
+        size_p = ctypes.POINTER(c_size_t)
+        lib.EVP_PKEY_get_octet_string_param.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_size_t,
+            size_p,
+        ]
+        lib.EVP_PKEY_get_octet_string_param.restype = c_int
+
         lib.EVP_PKEY_new_raw_public_key_ex.argtypes = [
             c_void_p,
             c_char_p,
@@ -188,10 +209,32 @@ class _OpenSslVerifyBackend:
         ]
         lib.EVP_PKEY_new_raw_public_key_ex.restype = c_void_p
 
+        lib.EVP_PKEY_new_raw_private_key_ex.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            c_void_p,
+            c_size_t,
+        ]
+        lib.EVP_PKEY_new_raw_private_key_ex.restype = c_void_p
+
         lib.EVP_MD_CTX_new.argtypes = []
         lib.EVP_MD_CTX_new.restype = c_void_p
         lib.EVP_MD_CTX_free.argtypes = [c_void_p]
         lib.EVP_MD_CTX_free.restype = None
+
+        lib.EVP_DigestSignInit_ex.argtypes = [
+            c_void_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_void_p,
+        ]
+        lib.EVP_DigestSignInit_ex.restype = c_int
+        lib.EVP_DigestSign.argtypes = [c_void_p, c_void_p, size_p, c_void_p, c_size_t]
+        lib.EVP_DigestSign.restype = c_int
 
         lib.EVP_DigestVerifyInit_ex.argtypes = [
             c_void_p,
@@ -225,6 +268,87 @@ class _OpenSslVerifyBackend:
                 f"{self._drain_errors()}. OpenSSL 3.5+ is required."
             )
         self._lib.EVP_PKEY_free(pkey)
+
+    def _get_param_bytes(self, pkey: int, param: bytes, expected_len: int) -> bytes:
+        out_len = ctypes.c_size_t(0)
+        rc = self._lib.EVP_PKEY_get_octet_string_param(
+            pkey, param, None, 0, ctypes.byref(out_len)
+        )
+        if rc != 1 or out_len.value != expected_len:
+            raise PqcBackendError(
+                f"Failed to query {param.decode()} length: {self._drain_errors()}"
+            )
+        buf = ctypes.create_string_buffer(out_len.value)
+        rc = self._lib.EVP_PKEY_get_octet_string_param(
+            pkey, param, buf, out_len.value, ctypes.byref(out_len)
+        )
+        if rc != 1 or out_len.value != expected_len:
+            raise PqcBackendError(
+                f"Failed to extract {param.decode()} bytes: {self._drain_errors()}"
+            )
+        return buf.raw
+
+    def mldsa65_keygen(self) -> tuple[bytes, bytes]:
+        pkey = self._lib.EVP_PKEY_Q_keygen(None, None, b"ML-DSA-65")
+        if not pkey:
+            raise PqcBackendError(f"ML-DSA-65 keygen failed: {self._drain_errors()}")
+        try:
+            pub = self._get_param_bytes(pkey, b"pub", MLDSA65_PUB_LEN)
+            priv = self._get_param_bytes(pkey, b"priv", MLDSA65_PRIV_LEN)
+            return pub, priv
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mldsa65_sign(self, priv_bytes: bytes, message: bytes) -> bytes:
+        if len(priv_bytes) != MLDSA65_PRIV_LEN:
+            raise ValueError(
+                f"ML-DSA-65 private key must be {MLDSA65_PRIV_LEN} bytes, got {len(priv_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_private_key_ex(
+            None, b"ML-DSA-65", None, priv_bytes, len(priv_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(f"Invalid ML-DSA-65 private key: {self._drain_errors()}")
+        mctx = None
+        try:
+            mctx = self._lib.EVP_MD_CTX_new()
+            if not mctx:
+                raise PqcBackendError(f"EVP_MD_CTX_new failed: {self._drain_errors()}")
+            if (
+                self._lib.EVP_DigestSignInit_ex(mctx, None, None, None, None, pkey, None)
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-DSA-65 DigestSignInit_ex failed: {self._drain_errors()}"
+                )
+            sig_len = ctypes.c_size_t(0)
+            if (
+                self._lib.EVP_DigestSign(
+                    mctx, None, ctypes.byref(sig_len), message, len(message)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-DSA-65 DigestSign size query failed: {self._drain_errors()}"
+                )
+            sig_buf = ctypes.create_string_buffer(sig_len.value)
+            if (
+                self._lib.EVP_DigestSign(
+                    mctx, sig_buf, ctypes.byref(sig_len), message, len(message)
+                )
+                != 1
+            ):
+                raise PqcBackendError(f"ML-DSA-65 DigestSign failed: {self._drain_errors()}")
+            sig = sig_buf.raw[: sig_len.value]
+            if len(sig) != MLDSA65_SIG_LEN:
+                raise PqcBackendError(
+                    f"Unexpected ML-DSA-65 signature length: {len(sig)}"
+                )
+            return sig
+        finally:
+            if mctx:
+                self._lib.EVP_MD_CTX_free(mctx)
+            self._lib.EVP_PKEY_free(pkey)
 
     def mldsa65_verify(self, pub_bytes: bytes, message: bytes, sig_bytes: bytes) -> bool:
         if len(pub_bytes) != MLDSA65_PUB_LEN or len(sig_bytes) != MLDSA65_SIG_LEN:
@@ -310,6 +434,73 @@ def decode_b64_exact(encoded: str, expected_len: int, field_name: str) -> bytes:
             f"{field_name} must decode to exactly {expected_len} bytes, got {len(raw)}"
         )
     return raw
+
+
+def generate_hybrid_sig_keypair() -> tuple[bytes, bytes]:
+    """Generate a Hybrid Ed25519 + ML-DSA-65 signing keypair (1984 B pub, 4064 B priv)."""
+    ed_priv_obj = Ed25519PrivateKey.generate()
+    ed_priv = ed_priv_obj.private_bytes_raw()
+    ed_pub = ed_priv_obj.public_key().public_bytes_raw()
+    ml_pub, ml_priv = get_pqc_backend().mldsa65_keygen()
+    return ed_pub + ml_pub, ed_priv + ml_priv
+
+
+def hybrid_sign(
+    ik_sig_priv: bytes,
+    message: bytes,
+    domain_prefix: bytes,
+) -> bytes:
+    """Sign ``domain_prefix || message`` with BOTH Ed25519 and ML-DSA-65."""
+    if len(ik_sig_priv) != HYBRID_SIG_PRIV_LEN:
+        raise ValueError(
+            f"ik_sig_priv must be {HYBRID_SIG_PRIV_LEN} bytes, got {len(ik_sig_priv)}"
+        )
+    signing_input = domain_prefix + message
+    ed_priv = Ed25519PrivateKey.from_private_bytes(ik_sig_priv[:ED25519_PRIV_LEN])
+    ed_sig = ed_priv.sign(signing_input)
+    ml_sig = get_pqc_backend().mldsa65_sign(ik_sig_priv[ED25519_PRIV_LEN:], signing_input)
+    return ed_sig + ml_sig
+
+
+def _derive_identity_key(secret_key: str) -> bytes:
+    raw = secret_key.strip().encode("utf-8")
+    if not raw:
+        raise NexusCryptoError("NEXUS_SECRET_KEY is required to protect Nexus identity key")
+    hkdf = HKDF(
+        algorithm=hashes.SHA384(),
+        length=AES256GCM_KEY_LEN,
+        salt=NEXUS_CONTACT_HKDF_SALT,
+        info=NEXUS_IDENTITY_INFO,
+    )
+    return hkdf.derive(raw)
+
+
+def encrypt_nexus_identity_key(
+    secret_key: str,
+    nexus_id: str,
+    priv_bytes: bytes,
+) -> tuple[bytes, bytes]:
+    """Encrypt the Nexus node's hybrid signing private key with AES-256-GCM."""
+    key = _derive_identity_key(secret_key)
+    nonce = os.urandom(AES256GCM_NONCE_LEN)
+    aad = f"campfire-nexus-identity-v1|{nexus_id}".encode()
+    ct = AESGCM(key).encrypt(nonce, priv_bytes, aad)
+    return ct, nonce
+
+
+def decrypt_nexus_identity_key(
+    secret_key: str,
+    nexus_id: str,
+    ciphertext: bytes,
+    nonce: bytes,
+) -> bytes:
+    """Decrypt the Nexus node's hybrid signing private key."""
+    key = _derive_identity_key(secret_key)
+    aad = f"campfire-nexus-identity-v1|{nexus_id}".encode()
+    try:
+        return AESGCM(key).decrypt(nonce, ciphertext, aad)
+    except InvalidTag as exc:
+        raise NexusCryptoError("Failed to decrypt Nexus identity private key") from exc
 
 
 def sig_fingerprint_sha384(ik_sig_pub: bytes) -> bytes:

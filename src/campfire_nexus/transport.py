@@ -44,6 +44,17 @@ class NexusHttpClientProtocol(Protocol):
         max_bytes: int = NEXUS_CALLBACK_MAX_RESPONSE_BYTES,
     ) -> NexusHttpResponse: ...
 
+    async def post(
+        self,
+        url: str,
+        *,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+        allowlist: tuple[str, ...] = (),
+        timeout: float = NEXUS_CALLBACK_TIMEOUT_SECONDS,
+        max_bytes: int = NEXUS_CALLBACK_MAX_RESPONSE_BYTES,
+    ) -> NexusHttpResponse: ...
+
 
 class _HttpCoreAsyncByteStream(httpx.AsyncByteStream):
     def __init__(self, stream: Any) -> None:
@@ -208,6 +219,54 @@ class HttpNexusCallbackClient:
         except httpx.HTTPError as exc:
             raise NexusTransportError(
                 f"Callback HTTP request failed: {type(exc).__name__}"
+            ) from exc
+        finally:
+            await transport.aclose()
+
+    async def post(
+        self,
+        url: str,
+        *,
+        content: bytes = b"",
+        headers: dict[str, str] | None = None,
+        allowlist: tuple[str, ...] = (),
+        timeout: float = NEXUS_CALLBACK_TIMEOUT_SECONDS,
+        max_bytes: int = NEXUS_CALLBACK_MAX_RESPONSE_BYTES,
+    ) -> NexusHttpResponse:
+        try:
+            normalized_url, resolved_ips = await asyncio.to_thread(
+                validate_and_resolve_callback_url,
+                url,
+                allowlist=allowlist,
+                resolve_dns=True,
+            )
+        except SsrfValidationError as exc:
+            raise NexusTransportError(f"SSRF guard rejected URL: {exc}") from exc
+
+        parsed = urlsplit(normalized_url)
+        hostname = parsed.hostname or ""
+        transport = _PinnedAsyncTransport(hostname, resolved_ips)
+        bounded_timeout = min(max(float(timeout), 0.5), NEXUS_CALLBACK_TIMEOUT_SECONDS)
+        bounded_max = min(max(int(max_bytes), 1024), NEXUS_CALLBACK_MAX_RESPONSE_BYTES)
+
+        try:
+            async with (
+                httpx.AsyncClient(
+                    transport=transport,
+                    follow_redirects=False,
+                    timeout=bounded_timeout,
+                ) as client,
+                client.stream("POST", normalized_url, headers=headers, content=content) as resp,
+            ):
+                body = await _read_bounded_body(resp, bounded_max)
+                return NexusHttpResponse(
+                    status_code=resp.status_code,
+                    headers={k.lower(): v for k, v in resp.headers.items()},
+                    content=body,
+                )
+        except httpx.HTTPError as exc:
+            raise NexusTransportError(
+                f"Mesh sync HTTP request failed: {type(exc).__name__}"
             ) from exc
         finally:
             await transport.aclose()

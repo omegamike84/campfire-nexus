@@ -167,3 +167,76 @@ class UnlistReplayNonce(Base):
     domain: Mapped[str] = mapped_column(String(253), nullable=False, index=True)
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class NexusIdentity(Base):
+    """Per-node Hybrid Ed25519+ML-DSA-65 Constellation signing identity (singleton id=1)."""
+
+    __tablename__ = "nexus_identity"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    nexus_id: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sig_private_key_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sig_private_key_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConstellationPeerState(Base):
+    """Configured peer supernode state, verified pubkey, and health telemetry."""
+
+    __tablename__ = "constellation_peer_states"
+
+    nexus_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    url: Mapped[str] = mapped_column(String(512), nullable=False)
+    nexus_sig_pub: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    accept_failover: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="unreachable")
+    last_sync_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_heartbeat_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+
+
+class ConstellationLocator(Base):
+    """Minimal locator record for opted-in Constellation DM servers (supports unlisted)."""
+
+    __tablename__ = "constellation_locators"
+
+    domain: Mapped[str] = mapped_column(String(253), primary_key=True)
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    api_base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    server_sig_fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    list_publicly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    allow_constellation_dms: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    locator_attestation_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConstellationBanTombstone(Base):
+    """Cross-mesh replicated abuse-ban tombstone preventing failover venue-shopping.
+
+    Tombstones are keyed and synchronized strictly by canonical ``domain``.
+    """
+
+    __tablename__ = "constellation_ban_tombstones"
+
+    domain: Mapped[str] = mapped_column(String(253), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(512), nullable=False, default="delisted_by_operator")
+    source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    delisted_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    relisted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+
+
+class MeshSyncReplayNonce(Base):
+    """Replay protection cache for signed Nexus-to-Nexus mesh sync payloads."""
+
+    __tablename__ = "mesh_sync_replay_nonces"
+
+    nonce_hash: Mapped[str] = mapped_column(String(96), primary_key=True)
+    sender_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False, index=True)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

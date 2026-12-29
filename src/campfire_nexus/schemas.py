@@ -19,6 +19,9 @@ class CheckinRequest(BaseModel):
     card: dict[str, Any]
     signature: str = Field(min_length=1, max_length=8192)
     admin_contact: str | None = Field(default=None, max_length=254)
+    list_publicly: bool = True
+    allow_constellation_dms: bool = False
+    locator_attestation: dict[str, Any] | None = None
 
     @field_validator("admin_contact")
     @classmethod
@@ -29,12 +32,14 @@ class CheckinRequest(BaseModel):
 
 
 class CheckinResponse(BaseModel):
-    status: Literal["listed"] = "listed"
+    status: Literal["listed", "vouched"] = "listed"
     domain: str
     expires_at: str
     verified_at: int
     admin_contact_stored: bool
     community_id: str | None = None
+    voucher: dict[str, Any] | None = None
+    mesh_roster: dict[str, Any] | None = None
 
 
 class MigrationRequest(BaseModel):
@@ -179,3 +184,58 @@ class AdminContactResponse(BaseModel):
     domain: str
     admin_contact: str | None
     updated_at: int | None
+
+
+class NexusInfoResponse(BaseModel):
+    nexus_id: str
+    nexus_url: str
+    title: str
+    nexus_sig_public_key: str
+    pqc_suite_version: str
+    max_voucher_ttl_seconds: int
+    mesh_roster: dict[str, Any]
+
+
+class ConstellationResolveResponse(BaseModel):
+    domain: str
+    community_id: str | None = None
+    api_base_url: str
+    server_sig_fingerprint_sha384: str
+    expires_at: int
+    source_nexus_id: str
+
+
+class MeshSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payload: dict[str, Any]
+    signature: str = Field(min_length=1, max_length=8192)
+
+
+class MeshSyncResponse(BaseModel):
+    payload: dict[str, Any]
+    signature: str
+    accepted_tombstones: int = 0
+    accepted_locators: int = 0
+
+
+class MeshSelfNodeInfo(BaseModel):
+    nexus_id: str
+    url: str
+    title: str
+    pqc_suite_version: str
+
+
+class MeshPeerStatusItem(BaseModel):
+    nexus_id: str
+    url: str
+    status: Literal["online", "degraded", "unreachable"]
+    last_sync_at: int | None = None
+    latency_ms: int | None = None
+    accept_failover: bool = True
+
+
+class MeshStatusResponse(BaseModel):
+    self_node: MeshSelfNodeInfo
+    peers: list[MeshPeerStatusItem]
+    generated_at: int
