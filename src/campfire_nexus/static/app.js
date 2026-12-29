@@ -224,6 +224,36 @@
     return Math.floor(delta / 86400) + "d ago";
   }
 
+  function copyTextWithFallback(text, btn, defaultLabel) {
+    const done = function () {
+      btn.textContent = "Copied";
+      window.setTimeout(function () { btn.textContent = defaultLabel; }, 2000);
+    };
+    const fail = function () {
+      btn.textContent = "Copy failed";
+      window.setTimeout(function () { btn.textContent = defaultLabel; }, 2000);
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(done).catch(fail);
+      return;
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) done();
+      else fail();
+    } catch (_err) {
+      fail();
+    }
+  }
+
   function renderMeshStatus(data) {
     const selfBox = document.getElementById("constellation-self");
     const peersGrid = document.getElementById("constellation-peers");
@@ -252,17 +282,11 @@
       if (self.pqc_suite_version) {
         fpRow.appendChild(el("span", "tag", String(self.pqc_suite_version)));
       }
-      if (self.nexus_id && navigator.clipboard) {
+      if (self.nexus_id) {
         const copyBtn = el("button", "btn btn-secondary btn-xs", "Copy PQ Fingerprint");
         copyBtn.type = "button";
         copyBtn.addEventListener("click", function () {
-          navigator.clipboard.writeText(String(self.nexus_id)).then(function () {
-            copyBtn.textContent = "Copied";
-            window.setTimeout(function () { copyBtn.textContent = "Copy PQ Fingerprint"; }, 2000);
-          }).catch(function () {
-            copyBtn.textContent = "Copy failed";
-            window.setTimeout(function () { copyBtn.textContent = "Copy PQ Fingerprint"; }, 2000);
-          });
+          copyTextWithFallback(String(self.nexus_id), copyBtn, "Copy PQ Fingerprint");
         });
         fpRow.appendChild(copyBtn);
       }
@@ -302,18 +326,12 @@
         meta.appendChild(el("span", "tag", peer.latency_ms + " ms"));
       }
       meta.appendChild(el("span", "tag", peer.accept_failover ? "Failover Ready" : "Sync Only"));
-      if (peer.nexus_id && navigator.clipboard) {
+      if (peer.nexus_id) {
         const peerCopy = el("button", "btn btn-secondary btn-xs", "Copy ID");
         peerCopy.type = "button";
         peerCopy.setAttribute("aria-label", "Copy PQ fingerprint for " + (peer.url || "peer"));
         peerCopy.addEventListener("click", function () {
-          navigator.clipboard.writeText(String(peer.nexus_id)).then(function () {
-            peerCopy.textContent = "Copied";
-            window.setTimeout(function () { peerCopy.textContent = "Copy ID"; }, 2000);
-          }).catch(function () {
-            peerCopy.textContent = "Copy failed";
-            window.setTimeout(function () { peerCopy.textContent = "Copy ID"; }, 2000);
-          });
+          copyTextWithFallback(String(peer.nexus_id), peerCopy, "Copy ID");
         });
         meta.appendChild(peerCopy);
       }
@@ -324,12 +342,14 @@
   }
 
   async function loadMeshStatus() {
+    const selfBox = document.getElementById("constellation-self");
     const statusEl = document.getElementById("constellation-status");
     try {
       const resp = await fetch("/api/v1/nexus/mesh/status", {
         headers: { Accept: "application/json" },
       });
       if (!resp.ok) {
+        if (selfBox) selfBox.hidden = true;
         if (statusEl) {
           statusEl.textContent = "Mesh status unavailable (HTTP " + resp.status + ").";
           statusEl.className = "muted status-error";
@@ -342,6 +362,7 @@
       }
       renderMeshStatus(data);
     } catch (_err) {
+      if (selfBox) selfBox.hidden = true;
       if (statusEl) {
         statusEl.textContent = "Unable to load Constellation mesh status.";
         statusEl.className = "muted status-error";
@@ -413,6 +434,12 @@
     });
 
     loadDirectory({});
+    const refreshMeshBtn = document.getElementById("constellation-refresh");
+    if (refreshMeshBtn) {
+      refreshMeshBtn.addEventListener("click", function () {
+        loadMeshStatus();
+      });
+    }
     loadMeshStatus();
     loadTelemetry();
   });

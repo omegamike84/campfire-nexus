@@ -65,9 +65,12 @@
     <section id="constellation" class="panel" aria-labelledby="constellation-heading">
       <div class="section-head">
         <h2 id="constellation-heading">Constellation Supernode Mesh</h2>
-        <span id="constellation-count" class="badge badge-muted">0 peers</span>
+        <div class="tag-row">
+          <span id="constellation-count" class="badge badge-muted">0 peers</span>
+          <button id="constellation-refresh" class="btn btn-secondary btn-xs" type="button">Refresh</button>
+        </div>
       </div>
-      <div id="constellation-self" class="server-card"></div>
+      <div id="constellation-self" class="server-card" hidden></div>
       <p id="constellation-status" class="muted" role="status"></p>
       <div id="constellation-peers" class="server-grid" aria-live="polite"></div>
     </section>
