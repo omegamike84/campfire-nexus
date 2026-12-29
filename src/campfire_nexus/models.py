@@ -216,7 +216,10 @@ class ConstellationLocator(Base):
 
 
 class ConstellationBanTombstone(Base):
-    """Cross-mesh replicated abuse-ban tombstone preventing failover venue-shopping."""
+    """Cross-mesh replicated abuse-ban tombstone preventing failover venue-shopping.
+
+    Tombstones are keyed and synchronized strictly by canonical ``domain``.
+    """
 
     __tablename__ = "constellation_ban_tombstones"
 

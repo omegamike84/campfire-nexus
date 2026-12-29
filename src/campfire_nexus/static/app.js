@@ -235,6 +235,7 @@
     clear(peersGrid);
 
     const self = data && data.self_node ? data.self_node : null;
+    selfBox.hidden = !self;
     if (self) {
       const head = el("div", "server-card-head");
       const titleBox = el("div");
@@ -248,6 +249,9 @@
       const fpText = el("code", "domain", self.nexus_id ? String(self.nexus_id).slice(0, 32) + "..." : "");
       fpText.title = self.nexus_id || "";
       fpRow.appendChild(fpText);
+      if (self.pqc_suite_version) {
+        fpRow.appendChild(el("span", "tag", String(self.pqc_suite_version)));
+      }
       if (self.nexus_id && navigator.clipboard) {
         const copyBtn = el("button", "btn btn-secondary btn-xs", "Copy PQ Fingerprint");
         copyBtn.type = "button";
@@ -255,7 +259,10 @@
           navigator.clipboard.writeText(String(self.nexus_id)).then(function () {
             copyBtn.textContent = "Copied";
             window.setTimeout(function () { copyBtn.textContent = "Copy PQ Fingerprint"; }, 2000);
-          }).catch(function () {});
+          }).catch(function () {
+            copyBtn.textContent = "Copy failed";
+            window.setTimeout(function () { copyBtn.textContent = "Copy PQ Fingerprint"; }, 2000);
+          });
         });
         fpRow.appendChild(copyBtn);
       }
@@ -279,7 +286,9 @@
       const titleBox = el("div");
       titleBox.appendChild(el("h3", "", peer.url || "Peer Supernode"));
       const fpShort = peer.nexus_id ? String(peer.nexus_id).slice(0, 20) + "..." : "";
-      titleBox.appendChild(el("div", "domain", fpShort));
+      const fpDiv = el("div", "domain", fpShort);
+      fpDiv.title = peer.nexus_id || "";
+      titleBox.appendChild(fpDiv);
       head.appendChild(titleBox);
 
       const st = peer.status === "online" ? "online" : peer.status === "degraded" ? "degraded" : "unreachable";
@@ -293,6 +302,21 @@
         meta.appendChild(el("span", "tag", peer.latency_ms + " ms"));
       }
       meta.appendChild(el("span", "tag", peer.accept_failover ? "Failover Ready" : "Sync Only"));
+      if (peer.nexus_id && navigator.clipboard) {
+        const peerCopy = el("button", "btn btn-secondary btn-xs", "Copy ID");
+        peerCopy.type = "button";
+        peerCopy.setAttribute("aria-label", "Copy PQ fingerprint for " + (peer.url || "peer"));
+        peerCopy.addEventListener("click", function () {
+          navigator.clipboard.writeText(String(peer.nexus_id)).then(function () {
+            peerCopy.textContent = "Copied";
+            window.setTimeout(function () { peerCopy.textContent = "Copy ID"; }, 2000);
+          }).catch(function () {
+            peerCopy.textContent = "Copy failed";
+            window.setTimeout(function () { peerCopy.textContent = "Copy ID"; }, 2000);
+          });
+        });
+        meta.appendChild(peerCopy);
+      }
       card.appendChild(meta);
 
       peersGrid.appendChild(card);
@@ -306,9 +330,16 @@
         headers: { Accept: "application/json" },
       });
       if (!resp.ok) {
+        if (statusEl) {
+          statusEl.textContent = "Mesh status unavailable (HTTP " + resp.status + ").";
+          statusEl.className = "muted status-error";
+        }
         return;
       }
       const data = await resp.json();
+      if (statusEl) {
+        statusEl.className = "muted";
+      }
       renderMeshStatus(data);
     } catch (_err) {
       if (statusEl) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -49,7 +50,9 @@ from campfire_nexus.transport import NexusHttpClientProtocol, NexusTransportErro
 logger = logging.getLogger("campfire_nexus.mesh")
 
 _DEV_FALLBACK_KEY = "campfire-nexus-dev-ephemeral-identity-key-not-for-prod"
-_MESH_SYNC_NONCE_TTL = 600
+_MESH_SYNC_NONCE_TTL = 660
+_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
+_MAX_LOCATOR_SYNC_TTL = 7 * 86400
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,6 +272,7 @@ def merge_sync_records(
     tombstones: list[dict[str, Any]],
     locators: list[dict[str, Any]],
     now: int,
+    require_https: bool = False,
 ) -> tuple[int, int]:
     """Merge tombstones and active non-banned locators received from a peered supernode."""
     accepted_tombs = 0
@@ -308,14 +312,26 @@ def merge_sync_records(
         fp = str(item.get("server_sig_fingerprint_sha384", "")).strip().lower()
         cid = item.get("community_id")
         exp = item.get("expires_at")
+        cid_clean: str | None = None
+        if cid is not None:
+            cand = str(cid).strip().lower()
+            if not _HEX96_RE.fullmatch(cand):
+                continue
+            cid_clean = cand
+        scheme_ok = (
+            api_url.startswith("https://")
+            if require_https
+            else (api_url.startswith("https://") or api_url.startswith("http://"))
+        )
         if (
             not domain
             or not api_url
-            or not (api_url.startswith("https://") or api_url.startswith("http://"))
-            or len(fp) != 96
+            or not scheme_ok
+            or not _HEX96_RE.fullmatch(fp)
             or not isinstance(exp, int)
             or isinstance(exp, bool)
             or exp <= now
+            or exp - now > _MAX_LOCATOR_SYNC_TTL
         ):
             continue
         if session.get(ConstellationBanTombstone, domain) is not None:
@@ -325,7 +341,7 @@ def merge_sync_records(
             session.add(
                 ConstellationLocator(
                     domain=domain,
-                    community_id=str(cid).strip().lower() if cid else None,
+                    community_id=cid_clean,
                     api_base_url=api_url,
                     server_sig_fingerprint_sha384=fp,
                     list_publicly=False,
@@ -339,9 +355,7 @@ def merge_sync_records(
         elif exp > existing_loc.expires_at:
             existing_loc.api_base_url = api_url
             existing_loc.server_sig_fingerprint_sha384 = fp
-            existing_loc.community_id = (
-                str(cid).strip().lower() if cid else existing_loc.community_id
-            )
+            existing_loc.community_id = cid_clean or existing_loc.community_id
             existing_loc.source_nexus_id = sender_nexus_id
             existing_loc.expires_at = exp
             existing_loc.updated_at = now
@@ -476,12 +490,20 @@ def prune_constellation_records(session: Session, *, now: int) -> dict[str, int]
     }
 
 
-def record_mesh_replay_nonce(session: Session, sender_nexus_id: str, nonce: str, now: int) -> None:
+def record_mesh_replay_nonce(
+    session: Session,
+    sender_nexus_id: str,
+    nonce: str,
+    now: int,
+    *,
+    skew_seconds: int = 300,
+) -> None:
+    ttl = max(_MESH_SYNC_NONCE_TTL, 2 * max(0, int(skew_seconds)) + 60)
     session.add(
         MeshSyncReplayNonce(
             nonce_hash=hash_sync_nonce(sender_nexus_id, nonce),
             sender_nexus_id=sender_nexus_id,
-            expires_at=now + _MESH_SYNC_NONCE_TTL,
+            expires_at=now + ttl,
             created_at=now,
         )
     )

@@ -69,6 +69,7 @@ from campfire_nexus.pqc import (
     encrypt_admin_contact,
     format_utc_iso,
     normalize_card_domain,
+    sig_fingerprint_sha384,
     verify_migration_certificate,
     verify_server_card_envelope,
     verify_unlist_proof,
@@ -115,9 +116,12 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TELEMETRY_WINDOW_SECONDS = 30 * 86400
 _ABUSE_REPORT_RETENTION_SECONDS = 90 * 86400
 _MAX_SIGNED_BODY_BYTES = 128 * 1024
-_BODY_LIMIT_PATHS = frozenset(
-    {"/api/v1/nexus/checkin", "/api/v1/nexus/migrate", "/api/v1/nexus/mesh/sync"}
-)
+_MAX_MESH_SYNC_BODY_BYTES = 512 * 1024
+_BODY_LIMIT_MAP = {
+    "/api/v1/nexus/checkin": _MAX_SIGNED_BODY_BYTES,
+    "/api/v1/nexus/migrate": _MAX_SIGNED_BODY_BYTES,
+    "/api/v1/nexus/mesh/sync": _MAX_MESH_SYNC_BODY_BYTES,
+}
 _OCCUPANCY_BUCKETS = ("0", "1-5", "6-15", "16-50", "51+")
 _HTML_CSP = (
     "default-src 'self'; "
@@ -387,17 +391,22 @@ def _create_db_engine(database_url: str) -> Engine:
 class _MaxBodySizeMiddleware:
     """Pure ASGI middleware capping request body size on pre-auth signed endpoints."""
 
-    def __init__(self, app: Any, *, paths: frozenset[str], max_bytes: int) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        path_limits: dict[str, int],
+    ) -> None:
         self.app = app
-        self.paths = paths
-        self.max_bytes = max_bytes
+        self.path_limits = path_limits
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if (
-            scope.get("type") != "http"
-            or scope.get("method") not in ("POST", "PUT", "PATCH")
-            or scope.get("path", "").rstrip("/") not in self.paths
-        ):
+        max_bytes = (
+            self.path_limits.get(scope.get("path", "").rstrip("/"))
+            if scope.get("type") == "http" and scope.get("method") in ("POST", "PUT", "PATCH")
+            else None
+        )
+        if max_bytes is None:
             await self.app(scope, receive, send)
             return
 
@@ -412,7 +421,7 @@ class _MaxBodySizeMiddleware:
                     )
                     await resp(scope, receive, send)
                     return
-                if content_length > self.max_bytes:
+                if content_length > max_bytes:
                     resp = JSONResponse(
                         status_code=413,
                         content={"detail": "request_body_too_large"},
@@ -428,7 +437,7 @@ class _MaxBodySizeMiddleware:
                 return
             body = message.get("body", b"")
             total += len(body)
-            if total > self.max_bytes:
+            if total > max_bytes:
                 resp = JSONResponse(
                     status_code=413,
                     content={"detail": "request_body_too_large"},
@@ -1005,9 +1014,12 @@ def create_app(
                     pruned = await asyncio.to_thread(
                         prune_expired_records, session_factory, now=now_ts
                     )
-                    with session_factory() as session:
-                        prune_constellation_records(session, now=now_ts)
-                        session.commit()
+                    def _prune_constellation(ts: int) -> None:
+                        with session_factory() as session:
+                            prune_constellation_records(session, now=ts)
+                            session.commit()
+
+                    await asyncio.to_thread(_prune_constellation, now_ts)
                     if pruned["listings"] or pruned["telemetry"]:
                         snapshot_cache.invalidate_all()
                     if any(pruned.values()):
@@ -1053,8 +1065,7 @@ def create_app(
 
     app.add_middleware(
         _MaxBodySizeMiddleware,
-        paths=_BODY_LIMIT_PATHS,
-        max_bytes=_MAX_SIGNED_BODY_BYTES,
+        path_limits=_BODY_LIMIT_MAP,
     )
 
     @app.middleware("http")
@@ -1372,7 +1383,7 @@ def create_app(
                     HYBRID_SIG_PUB_LEN,
                     "nexus_sig_public_key",
                 )
-                if hashlib.sha384(fetched).hexdigest() != sender_id:
+                if sig_fingerprint_sha384(fetched).hex() != sender_id:
                     raise CardVerificationError("pubkey_mismatch")
                 peer_pub = fetched
             except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
@@ -1400,7 +1411,13 @@ def create_app(
         def _apply() -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
             with sf() as session:
                 try:
-                    record_mesh_replay_nonce(session, sender_id, verified["nonce"], now)
+                    record_mesh_replay_nonce(
+                        session,
+                        sender_id,
+                        verified["nonce"],
+                        now,
+                        skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    )
                     session.flush()
                 except IntegrityError as exc:
                     session.rollback()
@@ -1422,6 +1439,7 @@ def create_app(
                     tombstones=verified["delisted_tombstones"],
                     locators=verified["locators"],
                     now=now,
+                    require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
                 )
                 out_tombs, out_locs = export_sync_records(session, now=now)
                 session.commit()
@@ -1429,7 +1447,8 @@ def create_app(
 
         n_tombs, n_locs, out_tombs, out_locs = await asyncio.to_thread(_apply)
         mesh_status_cache.invalidate()
-        reply_env = sign_mesh_sync_payload(
+        reply_env = await asyncio.to_thread(
+            sign_mesh_sync_payload,
             sender_priv=identity.sig_private_key,
             sender_nexus_id=identity.nexus_id,
             sender_nexus_url=identity.nexus_url,
@@ -1775,6 +1794,13 @@ def create_app(
                         expires_at=v_exp,
                     )
                     roster_env = build_signed_mesh_roster(session, identity, now=now)
+                else:
+                    # Revoke any previously cached locator when opting out of Constellation DMs.
+                    session.execute(
+                        delete(ConstellationLocator).where(
+                            ConstellationLocator.domain == verified.domain
+                        )
+                    )
 
                 session.commit()
                 return stored, voucher_env, roster_env
@@ -2846,35 +2872,37 @@ def create_app(
             listing = session.scalar(
                 select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
             )
-            if listing is None:
+            loc_row = session.get(ConstellationLocator, norm_domain)
+            if listing is None and loc_row is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="listing_not_found",
                 )
-            listing.status = "delisted"
-            listing.delist_reason = body.reason.strip()
-            listing.updated_at = now
-            _remove_mutual_edges_for_domain(session, norm_domain)
+            reason = body.reason.strip()
+            if listing is not None:
+                listing.status = "delisted"
+                listing.delist_reason = reason
+                listing.updated_at = now
+                _remove_mutual_edges_for_domain(session, norm_domain)
             identity: LoadedNexusIdentity = request.app.state.nexus_identity
             tomb = session.get(ConstellationBanTombstone, norm_domain)
             if tomb is None:
                 session.add(
                     ConstellationBanTombstone(
                         domain=norm_domain,
-                        reason=listing.delist_reason,
+                        reason=reason,
                         source_nexus_id=identity.nexus_id,
                         delisted_at=now,
                     )
                 )
             else:
-                tomb.reason = listing.delist_reason
+                tomb.reason = reason
                 tomb.source_nexus_id = identity.nexus_id
                 tomb.delisted_at = now
             session.execute(
                 delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
             )
             session.commit()
-            reason = listing.delist_reason
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()
         return AdminListingStatusResponse(

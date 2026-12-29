@@ -400,3 +400,205 @@ def test_nexus_static_has_zero_innerhtml() -> None:
         if p.is_file() and p.suffix in {".js", ".html"}:
             text = p.read_text(encoding="utf-8")
             assert "innerHTML" not in text, f"Found innerHTML in {p.name}"
+
+
+def test_nexus_verifies_constellation_vectors() -> None:
+    import pytest
+
+    from campfire_nexus.constellation import verify_mesh_sync_payload
+    from campfire_nexus.pqc import CardVerificationError
+
+    vec_path = (
+        Path(__file__).resolve().parents[2]
+        / "campfire-sdk"
+        / "vectors"
+        / "pqc_constellation_v1_vectors.json"
+    )
+    v = json.loads(vec_path.read_text(encoding="utf-8"))
+    now = v["now"]
+    issuer_pub = base64.b64decode(v["issuer"]["nexus_sig_pub_b64"])
+    peer_pub = base64.b64decode(v["peer"]["nexus_sig_pub_b64"])
+
+    assert (
+        verify_constellation_voucher(v["voucher_valid"]["envelope"], issuer_pub, now=now)["domain"]
+        == "alpha.campfire.test"
+    )
+    with pytest.raises(CardVerificationError):
+        verify_constellation_voucher(v["voucher_tampered"]["envelope"], issuer_pub, now=now)
+
+    assert (
+        len(
+            verify_constellation_mesh_roster(v["roster_valid"]["envelope"], issuer_pub, now=now)[
+                "peers"
+            ]
+        )
+        == 1
+    )
+    with pytest.raises(CardVerificationError):
+        verify_constellation_mesh_roster(v["roster_tampered"]["envelope"], issuer_pub, now=now)
+
+    assert (
+        verify_mesh_sync_payload(
+            v["mesh_sync_valid"]["envelope"]["payload"],
+            v["mesh_sync_valid"]["envelope"]["signature"],
+            peer_pub,
+            now=now,
+        )["sender_nexus_id"]
+        == v["peer"]["nexus_id"]
+    )
+    with pytest.raises(CardVerificationError):
+        verify_mesh_sync_payload(
+            v["mesh_sync_tampered"]["envelope"]["payload"],
+            v["mesh_sync_tampered"]["envelope"]["signature"],
+            peer_pub,
+            now=now,
+        )
+
+
+def test_unlisted_locator_revocation_admin_delist_and_body_limits(tmp_path: Path) -> None:
+    now = 1_798_500_000
+    client_http = _MockMeshClient()
+    srv_pub, srv_priv = generate_hybrid_sig_keypair()
+    srv_fp = sig_fingerprint_sha384(srv_pub).hex()
+    domain = "unlisted-ops.campfire.test"
+    client_http.well_known[f"https://{domain}/api/v1/info"] = {
+        "home_domain": domain,
+        "federation_enabled": True,
+        "server_sig_public_key": base64.b64encode(srv_pub).decode("ascii"),
+        "server_sig_fingerprint_sha384": srv_fp,
+        "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+    }
+    cfg = NexusSettings(
+        NEXUS_DATABASE_URL=f"sqlite:///{tmp_path / 'ops.db'}",
+        NEXUS_SECRET_KEY=TEST_SECRET,
+        NEXUS_ADMIN_TOKEN=TEST_ADMIN,
+        NEXUS_ENVIRONMENT="development",
+        NEXUS_AUTO_CREATE_TABLES=True,
+        NEXUS_PUBLIC_URL="https://nexus-ops.example.org",
+        NEXUS_DOMAIN_ALLOWLIST=domain,
+        NEXUS_ALLOW_INSECURE_HTTP=False,
+        NEXUS_MESH_SYNC_INTERVAL_SECONDS=3600,
+    )
+    app = create_app(settings=cfg, http_client=client_http, now_fn=lambda: now)
+    with TestClient(app) as tc:
+        card, sig = _make_signed_card(
+            domain=domain,
+            api_base_url=f"https://{domain}",
+            now=now,
+            server_pub=srv_pub,
+            server_priv=srv_priv,
+        )
+        # Opt in unlisted Constellation DMs.
+        r_on = tc.post(
+            "/api/v1/nexus/checkin",
+            json={
+                "card": card,
+                "signature": sig,
+                "list_publicly": False,
+                "allow_constellation_dms": True,
+            },
+        )
+        assert r_on.status_code == 200, r_on.text
+        assert tc.get(f"/api/v1/nexus/resolve/{domain}").status_code == 200
+
+        # Flip allow_constellation_dms True -> False (with list_publicly=True) revokes locator.
+        r_off = tc.post(
+            "/api/v1/nexus/checkin",
+            json={
+                "card": card,
+                "signature": sig,
+                "list_publicly": True,
+                "allow_constellation_dms": False,
+            },
+        )
+        assert r_off.status_code == 200, r_off.text
+        assert tc.get(f"/api/v1/nexus/resolve/{domain}").status_code == 404
+
+        # Re-check-in as purely unlisted on a second domain and admin-delist it.
+        domain2 = "unlisted-ban.campfire.test"
+        pub2, priv2 = generate_hybrid_sig_keypair()
+        fp2 = sig_fingerprint_sha384(pub2).hex()
+        client_http.well_known[f"https://{domain2}/api/v1/info"] = {
+            "home_domain": domain2,
+            "federation_enabled": True,
+            "server_sig_public_key": base64.b64encode(pub2).decode("ascii"),
+            "server_sig_fingerprint_sha384": fp2,
+            "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+        }
+        cfg_d2 = NexusSettings(
+            NEXUS_DATABASE_URL=f"sqlite:///{tmp_path / 'ops2.db'}",
+            NEXUS_SECRET_KEY=TEST_SECRET,
+            NEXUS_ADMIN_TOKEN=TEST_ADMIN,
+            NEXUS_ENVIRONMENT="development",
+            NEXUS_AUTO_CREATE_TABLES=True,
+            NEXUS_PUBLIC_URL="https://nexus-ops2.example.org",
+            NEXUS_DOMAIN_ALLOWLIST=domain2,
+            NEXUS_ALLOW_INSECURE_HTTP=False,
+            NEXUS_MESH_SYNC_INTERVAL_SECONDS=3600,
+        )
+        app2 = create_app(settings=cfg_d2, http_client=client_http, now_fn=lambda: now)
+        with TestClient(app2) as tc2:
+            card2, sig2 = _make_signed_card(
+                domain=domain2,
+                api_base_url=f"https://{domain2}",
+                now=now,
+                server_pub=pub2,
+                server_priv=priv2,
+            )
+            assert (
+                tc2.post(
+                    "/api/v1/nexus/checkin",
+                    json={
+                        "card": card2,
+                        "signature": sig2,
+                        "list_publicly": False,
+                        "allow_constellation_dms": True,
+                    },
+                ).status_code
+                == 200
+            )
+            r_delist = tc2.post(
+                f"/api/v1/nexus/admin/listings/{domain2}/delist",
+                headers={"Authorization": f"Bearer {TEST_ADMIN}"},
+                json={"reason": "abuse"},
+            )
+            assert r_delist.status_code == 200, r_delist.text
+            assert tc2.get(f"/api/v1/nexus/resolve/{domain2}").status_code == 404
+            assert (
+                tc2.post(
+                    "/api/v1/nexus/checkin",
+                    json={
+                        "card": card2,
+                        "signature": sig2,
+                        "list_publicly": False,
+                        "allow_constellation_dms": True,
+                    },
+                ).status_code
+                == 403
+            )
+
+        # Per-path body limits: /checkin capped at 128 KiB, /mesh/sync allows up to 512 KiB.
+        body_200k = b'{"pad":"' + (b"a" * (200 * 1024)) + b'"}'
+        body_600k = b'{"pad":"' + (b"a" * (600 * 1024)) + b'"}'
+        assert (
+            tc.post(
+                "/api/v1/nexus/checkin",
+                content=body_200k,
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 413
+        )
+        r_sync_mid = tc.post(
+            "/api/v1/nexus/mesh/sync",
+            content=body_200k,
+            headers={"content-type": "application/json"},
+        )
+        assert r_sync_mid.status_code != 413
+        assert (
+            tc.post(
+                "/api/v1/nexus/mesh/sync",
+                content=body_600k,
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 413
+        )

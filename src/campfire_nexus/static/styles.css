@@ -446,8 +446,17 @@ textarea:focus {
 
 .badge-unreachable {
   background: rgba(220, 80, 80, 0.16);
-  color: var(--danger);
-  border: 1px solid rgba(220, 80, 80, 0.45);
+  color: #f29b9b;
+  border: 1px solid rgba(242, 155, 155, 0.5);
+}
+
+.server-card-head {
+  flex-wrap: wrap;
+}
+
+.server-card-head h3,
+.server-card .domain {
+  overflow-wrap: anywhere;
 }
 
 .mesh-fp-row {
