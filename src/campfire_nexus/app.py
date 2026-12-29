@@ -30,10 +30,30 @@ from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from campfire_nexus import __version__
 from campfire_nexus.config import NexusSettings
+from campfire_nexus.constellation import (
+    sign_constellation_voucher,
+    sign_mesh_sync_payload,
+    verify_mesh_sync_payload,
+)
+from campfire_nexus.mesh_service import (
+    LoadedNexusIdentity,
+    MeshStatusCache,
+    build_mesh_status_response,
+    build_signed_mesh_roster,
+    ensure_nexus_identity_and_peers,
+    export_sync_records,
+    merge_sync_records,
+    prune_constellation_records,
+    record_mesh_replay_nonce,
+    sync_constellation_mesh_once,
+)
 from campfire_nexus.models import (
     AbuseReport,
     AdminContactInternal,
     Base,
+    ConstellationBanTombstone,
+    ConstellationLocator,
+    ConstellationPeerState,
     DirectoryListing,
     DirectoryMutualEdge,
     TelemetryReport,
@@ -68,10 +88,15 @@ from campfire_nexus.schemas import (
     AdminReportsResponse,
     CheckinRequest,
     CheckinResponse,
+    ConstellationResolveResponse,
     DirectoryEdge,
     DirectoryResponse,
+    MeshStatusResponse,
+    MeshSyncRequest,
+    MeshSyncResponse,
     MigrationRequest,
     MigrationResponse,
+    NexusInfoResponse,
     TelemetryAckResponse,
     TelemetryPayload,
     TelemetrySummaryResponse,
@@ -90,7 +115,9 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _TELEMETRY_WINDOW_SECONDS = 30 * 86400
 _ABUSE_REPORT_RETENTION_SECONDS = 90 * 86400
 _MAX_SIGNED_BODY_BYTES = 128 * 1024
-_BODY_LIMIT_PATHS = frozenset({"/api/v1/nexus/checkin", "/api/v1/nexus/migrate"})
+_BODY_LIMIT_PATHS = frozenset(
+    {"/api/v1/nexus/checkin", "/api/v1/nexus/migrate", "/api/v1/nexus/mesh/sync"}
+)
 _OCCUPANCY_BUCKETS = ("0", "1-5", "6-15", "16-50", "51+")
 _HTML_CSP = (
     "default-src 'self'; "
@@ -942,6 +969,7 @@ def create_app(
         now_fn=(lambda: float(clock())) if now_fn is not None else None,
     )
     snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
+    mesh_status_cache = MeshStatusCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
     ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
 
     @asynccontextmanager
@@ -954,6 +982,9 @@ def create_app(
             sqlite_fts5_enabled = _ensure_phase16_scale_schema(engine)
         else:
             sqlite_fts5_enabled = _sqlite_fts5_exists(engine)
+        nexus_identity = await asyncio.to_thread(
+            ensure_nexus_identity_and_peers, session_factory, cfg, now=int(clock())
+        )
         app.state.engine = engine
         app.state.session_factory = session_factory
         app.state.sqlite_fts5_enabled = sqlite_fts5_enabled
@@ -962,15 +993,21 @@ def create_app(
         app.state.rate_limiter = rate_limiter
         app.state.daily_rate_limiter = daily_rate_limiter
         app.state.snapshot_cache = snapshot_cache
+        app.state.mesh_status_cache = mesh_status_cache
         app.state.ownership_cache = ownership_cache
+        app.state.nexus_identity = nexus_identity
 
         async def _reaper_loop() -> None:
             while True:
                 try:
                     await asyncio.sleep(cfg.NEXUS_REAPER_INTERVAL_SECONDS)
+                    now_ts = int(clock())
                     pruned = await asyncio.to_thread(
-                        prune_expired_records, session_factory, now=int(clock())
+                        prune_expired_records, session_factory, now=now_ts
                     )
+                    with session_factory() as session:
+                        prune_constellation_records(session, now=now_ts)
+                        session.commit()
                     if pruned["listings"] or pruned["telemetry"]:
                         snapshot_cache.invalidate_all()
                     if any(pruned.values()):
@@ -980,11 +1017,27 @@ def create_app(
                 except Exception as exc:
                     logger.warning("Reaper iteration failed: %s", type(exc).__name__)
 
+        async def _mesh_sync_loop() -> None:
+            if not cfg.peers_tuple:
+                return
+            while True:
+                try:
+                    await asyncio.sleep(cfg.NEXUS_MESH_SYNC_INTERVAL_SECONDS)
+                    await sync_constellation_mesh_once(app.state, now=int(clock()))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Mesh sync loop failed: %s", type(exc).__name__)
+
         reaper_task = asyncio.create_task(_reaper_loop())
+        mesh_task = asyncio.create_task(_mesh_sync_loop())
         try:
             yield
         finally:
+            mesh_task.cancel()
             reaper_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await mesh_task
             with suppress(asyncio.CancelledError):
                 await reaper_task
             engine.dispose()
@@ -1206,12 +1259,203 @@ def create_app(
     # Server Check-In & Self-Unlist
     # ------------------------------------------------------------------
 
+    @app.get("/api/v1/nexus/info", response_model=NexusInfoResponse, tags=["constellation"])
+    def nexus_info(request: Request) -> NexusInfoResponse:
+        now = int(clock())
+        identity: LoadedNexusIdentity = request.app.state.nexus_identity
+        sf = _session_factory(request)
+        with sf() as session:
+            roster = build_signed_mesh_roster(session, identity, now=now)
+        return NexusInfoResponse(
+            nexus_id=identity.nexus_id,
+            nexus_url=identity.nexus_url,
+            title=cfg.NEXUS_TITLE,
+            nexus_sig_public_key=base64.b64encode(identity.sig_public_key).decode("ascii"),
+            pqc_suite_version=PQC_SUITE_VERSION,
+            max_voucher_ttl_seconds=cfg.NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS,
+            mesh_roster=roster,
+        )
+
+    @app.get("/api/v1/nexus/mesh/status", response_model=MeshStatusResponse, tags=["constellation"])
+    def nexus_mesh_status(request: Request) -> MeshStatusResponse:
+        now = int(clock())
+        cached = mesh_status_cache.get(now)
+        if cached is not None:
+            return cached
+        identity: LoadedNexusIdentity = request.app.state.nexus_identity
+        sf = _session_factory(request)
+        with sf() as session:
+            resp = build_mesh_status_response(session, identity, cfg, now=now)
+        mesh_status_cache.set(resp, now)
+        return resp
+
+    @app.get(
+        "/api/v1/nexus/resolve/{target}",
+        response_model=ConstellationResolveResponse,
+        tags=["constellation"],
+    )
+    def resolve_constellation_locator(
+        target: str,
+        request: Request,
+    ) -> ConstellationResolveResponse:
+        _check_rate_limit(request, "resolve", cfg.NEXUS_RATE_LIMIT_RESOLVE_PER_MINUTE)
+        norm = target.strip().lower()
+        now = int(clock())
+        sf = _session_factory(request)
+        with sf() as session:
+            row = session.scalar(
+                select(ConstellationLocator).where(
+                    or_(
+                        ConstellationLocator.domain == norm,
+                        ConstellationLocator.community_id == norm,
+                    ),
+                    ConstellationLocator.allow_constellation_dms.is_(True),
+                    ConstellationLocator.expires_at > now,
+                )
+            )
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="locator_not_found",
+                )
+            if session.get(ConstellationBanTombstone, row.domain) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="domain_delisted",
+                )
+            return ConstellationResolveResponse(
+                domain=row.domain,
+                community_id=row.community_id,
+                api_base_url=row.api_base_url,
+                server_sig_fingerprint_sha384=row.server_sig_fingerprint_sha384,
+                expires_at=row.expires_at,
+                source_nexus_id=row.source_nexus_id,
+            )
+
+    @app.post("/api/v1/nexus/mesh/sync", response_model=MeshSyncResponse, tags=["constellation"])
+    async def mesh_sync(
+        request: Request,
+        body: MeshSyncRequest,
+    ) -> MeshSyncResponse:
+        import secrets
+
+        _check_rate_limit(request, "mesh_sync", cfg.NEXUS_RATE_LIMIT_MESH_SYNC_PER_MINUTE)
+        now = int(clock())
+        sender_id = str(body.payload.get("sender_nexus_id", "")).strip().lower()
+        sf = _session_factory(request)
+        identity: LoadedNexusIdentity = request.app.state.nexus_identity
+
+        with sf() as session:
+            peer = session.get(ConstellationPeerState, sender_id)
+            if peer is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="unknown_mesh_peer",
+                )
+            peer_pub = bytes(peer.nexus_sig_pub) if peer.nexus_sig_pub else None
+            peer_url = peer.url.rstrip("/")
+
+        if peer_pub is None:
+            try:
+                info_resp = await callback_client.get(
+                    f"{peer_url}/api/v1/nexus/info",
+                    headers={"Accept": "application/json"},
+                    allowlist=cfg.allowlist_tuple,
+                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+                )
+                if info_resp.status_code != 200:
+                    raise NexusTransportError(f"HTTP {info_resp.status_code}")
+                info_obj = json.loads(info_resp.content.decode("utf-8"))
+                fetched = decode_b64_exact(
+                    info_obj.get("nexus_sig_public_key"),
+                    HYBRID_SIG_PUB_LEN,
+                    "nexus_sig_public_key",
+                )
+                if hashlib.sha384(fetched).hexdigest() != sender_id:
+                    raise CardVerificationError("pubkey_mismatch")
+                peer_pub = fetched
+            except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"peer_key_bootstrap_failed: {exc}",
+                ) from exc
+
+        try:
+            async with pqc_verify_sem:
+                verified = await asyncio.to_thread(
+                    verify_mesh_sync_payload,
+                    body.payload,
+                    body.signature,
+                    peer_pub,
+                    now=now,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                )
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"invalid_mesh_sync: {exc}",
+            ) from exc
+
+        def _apply() -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
+            with sf() as session:
+                try:
+                    record_mesh_replay_nonce(session, sender_id, verified["nonce"], now)
+                    session.flush()
+                except IntegrityError as exc:
+                    session.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="mesh_sync_nonce_replay",
+                    ) from exc
+                db_peer = session.get(ConstellationPeerState, sender_id)
+                if db_peer is not None:
+                    db_peer.nexus_sig_pub = peer_pub
+                    db_peer.status = "online"
+                    db_peer.last_sync_at = now
+                    db_peer.last_heartbeat_at = now
+                    db_peer.consecutive_failures = 0
+                    db_peer.last_error = None
+                n_tombs, n_locs = merge_sync_records(
+                    session,
+                    sender_nexus_id=sender_id,
+                    tombstones=verified["delisted_tombstones"],
+                    locators=verified["locators"],
+                    now=now,
+                )
+                out_tombs, out_locs = export_sync_records(session, now=now)
+                session.commit()
+                return n_tombs, n_locs, out_tombs, out_locs
+
+        n_tombs, n_locs, out_tombs, out_locs = await asyncio.to_thread(_apply)
+        mesh_status_cache.invalidate()
+        reply_env = sign_mesh_sync_payload(
+            sender_priv=identity.sig_private_key,
+            sender_nexus_id=identity.nexus_id,
+            sender_nexus_url=identity.nexus_url,
+            timestamp=now,
+            nonce=secrets.token_hex(16),
+            delisted_tombstones=out_tombs,
+            locators=out_locs,
+        )
+        return MeshSyncResponse(
+            payload=reply_env["payload"],
+            signature=reply_env["signature"],
+            accepted_tombstones=n_tombs,
+            accepted_locators=n_locs,
+        )
+
     @app.post("/api/v1/nexus/checkin", response_model=CheckinResponse, tags=["directory"])
     async def checkin_server_card(
         request: Request,
         body: CheckinRequest,
     ) -> CheckinResponse:
         _check_rate_limit(request, "checkin", cfg.NEXUS_RATE_LIMIT_CHECKIN_PER_MINUTE)
+        if not body.list_publicly and not body.allow_constellation_dms:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="at_least_one_of_list_publicly_or_allow_constellation_dms_required",
+            )
         now = int(clock())
 
         try:
@@ -1248,6 +1492,11 @@ def create_app(
 
         def _check_preconditions() -> None:
             with sf() as session:
+                if session.get(ConstellationBanTombstone, verified.domain) is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="domain_delisted",
+                    )
                 existing = session.scalar(
                     select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
                 )
@@ -1328,159 +1577,209 @@ def create_app(
             "signature": verified.signature_b64,
         }
 
-        def _upsert_listing() -> bool:
+        def _upsert_listing() -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+            identity: LoadedNexusIdentity = request.app.state.nexus_identity
             with sf() as session:
-                listing = session.scalar(
-                    select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
-                )
-                if listing is not None:
-                    if listing.status == "delisted":
-                        raise HTTPException(
-                            status_code=status.HTTP_403_FORBIDDEN,
-                            detail="domain_delisted",
-                        )
-                    if verified.issued_at < listing.issued_at:
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail="stale_server_card",
-                        )
-                    if (
-                        listing.community_id is not None
-                        and listing.community_id != verified.community_id
-                    ):
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail="community_id_mismatch",
-                        )
-                if verified.community_id is not None:
-                    others = list(
-                        session.scalars(
-                            select(DirectoryListing)
-                            .where(
-                                DirectoryListing.community_id == verified.community_id,
-                                DirectoryListing.domain != verified.domain,
-                            )
-                            .order_by(
-                                DirectoryListing.created_at.asc(),
-                                DirectoryListing.domain.asc(),
-                            )
-                        )
+                if session.get(ConstellationBanTombstone, verified.domain) is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="domain_delisted",
                     )
-                    if others:
-                        if any(other.status == "delisted" for other in others):
+                stored = False
+                if body.list_publicly:
+                    listing = session.scalar(
+                        select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
+                    )
+                    if listing is not None:
+                        if listing.status == "delisted":
                             raise HTTPException(
                                 status_code=status.HTTP_403_FORBIDDEN,
-                                detail="community_delisted",
+                                detail="domain_delisted",
                             )
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail="community_id_already_registered",
+                        if verified.issued_at < listing.issued_at:
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="stale_server_card",
+                            )
+                        if (
+                            listing.community_id is not None
+                            and listing.community_id != verified.community_id
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="community_id_mismatch",
+                            )
+                    if verified.community_id is not None:
+                        others = list(
+                            session.scalars(
+                                select(DirectoryListing)
+                                .where(
+                                    DirectoryListing.community_id == verified.community_id,
+                                    DirectoryListing.domain != verified.domain,
+                                )
+                                .order_by(
+                                    DirectoryListing.created_at.asc(),
+                                    DirectoryListing.domain.asc(),
+                                )
+                            )
                         )
-                total_occupants, open_seats, search_text = _compute_listing_search_fields(
-                    domain=verified.domain,
-                    community_name=verified.community_name,
-                    description=verified.description,
-                    tags=verified.tags,
-                    listed_rooms=verified.listed_rooms,
-                )
-                if listing is None:
-                    listing = DirectoryListing(
+                        if others:
+                            if any(other.status == "delisted" for other in others):
+                                raise HTTPException(
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="community_delisted",
+                                )
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="community_id_already_registered",
+                            )
+                    total_occupants, open_seats, search_text = _compute_listing_search_fields(
                         domain=verified.domain,
-                        api_base_url=verified.api_base_url,
                         community_name=verified.community_name,
                         description=verified.description,
-                        tags_json=list(verified.tags),
-                        public_link=verified.public_link,
-                        require_invite=verified.require_invite,
-                        server_sig_public_key=verified.server_sig_public_key,
-                        server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
-                        listed_rooms_json=verified.listed_rooms,
-                        linked_portals_json=list(verified.linked_portals),
-                        card_envelope_json=envelope_payload,
-                        community_id=verified.community_id,
-                        migration_seq=0,
-                        total_occupants=total_occupants,
-                        open_seats=open_seats,
-                        search_text=search_text,
-                        status="active",
-                        delist_reason=None,
-                        issued_at=verified.issued_at,
-                        expires_at=verified.expires_at,
-                        verified_at=now,
-                        last_checkin_at=now,
-                        created_at=now,
-                        updated_at=now,
+                        tags=verified.tags,
+                        listed_rooms=verified.listed_rooms,
                     )
-                    session.add(listing)
-                    try:
-                        session.flush()
-                    except IntegrityError as exc:
-                        session.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail="community_id_already_registered"
-                            if verified.community_id is not None
-                            else "listing_conflict",
-                        ) from exc
-                else:
-                    listing.api_base_url = verified.api_base_url
-                    listing.community_name = verified.community_name
-                    listing.description = verified.description
-                    listing.tags_json = list(verified.tags)
-                    listing.public_link = verified.public_link
-                    listing.require_invite = verified.require_invite
-                    listing.server_sig_public_key = verified.server_sig_public_key
-                    listing.server_sig_fingerprint_sha384 = verified.server_sig_fingerprint_sha384
-                    listing.listed_rooms_json = verified.listed_rooms
-                    listing.linked_portals_json = list(verified.linked_portals)
-                    listing.card_envelope_json = envelope_payload
-                    if verified.community_id is not None:
-                        listing.community_id = verified.community_id
-                    listing.total_occupants = total_occupants
-                    listing.open_seats = open_seats
-                    listing.search_text = search_text
-                    listing.issued_at = verified.issued_at
-                    listing.expires_at = verified.expires_at
-                    listing.verified_at = now
-                    listing.last_checkin_at = now
-                    listing.updated_at = now
-                    session.flush()
-
-                _sync_mutual_edges_for_domain(session, verified.domain)
-
-                stored = False
-                if clear_contact:
-                    session.execute(
-                        delete(AdminContactInternal).where(
-                            AdminContactInternal.domain == verified.domain
-                        )
-                    )
-                    stored = False
-                elif encrypted_contact is not None:
-                    ct, nonce = encrypted_contact
-                    contact_row = session.scalar(
-                        select(AdminContactInternal).where(
-                            AdminContactInternal.domain == verified.domain
-                        )
-                    )
-                    if contact_row is None:
-                        contact_row = AdminContactInternal(
+                    if listing is None:
+                        listing = DirectoryListing(
                             domain=verified.domain,
-                            contact_ciphertext=ct,
-                            contact_nonce=nonce,
+                            api_base_url=verified.api_base_url,
+                            community_name=verified.community_name,
+                            description=verified.description,
+                            tags_json=list(verified.tags),
+                            public_link=verified.public_link,
+                            require_invite=verified.require_invite,
+                            server_sig_public_key=verified.server_sig_public_key,
+                            server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
+                            listed_rooms_json=verified.listed_rooms,
+                            linked_portals_json=list(verified.linked_portals),
+                            card_envelope_json=envelope_payload,
+                            community_id=verified.community_id,
+                            migration_seq=0,
+                            total_occupants=total_occupants,
+                            open_seats=open_seats,
+                            search_text=search_text,
+                            status="active",
+                            delist_reason=None,
+                            issued_at=verified.issued_at,
+                            expires_at=verified.expires_at,
+                            verified_at=now,
+                            last_checkin_at=now,
+                            created_at=now,
                             updated_at=now,
                         )
-                        session.add(contact_row)
+                        session.add(listing)
+                        try:
+                            session.flush()
+                        except IntegrityError as exc:
+                            session.rollback()
+                            raise HTTPException(
+                                status_code=status.HTTP_409_CONFLICT,
+                                detail="community_id_already_registered"
+                                if verified.community_id is not None
+                                else "listing_conflict",
+                            ) from exc
                     else:
-                        contact_row.contact_ciphertext = ct
-                        contact_row.contact_nonce = nonce
-                        contact_row.updated_at = now
-                    stored = True
+                        listing.api_base_url = verified.api_base_url
+                        listing.community_name = verified.community_name
+                        listing.description = verified.description
+                        listing.tags_json = list(verified.tags)
+                        listing.public_link = verified.public_link
+                        listing.require_invite = verified.require_invite
+                        listing.server_sig_public_key = verified.server_sig_public_key
+                        listing.server_sig_fingerprint_sha384 = (
+                            verified.server_sig_fingerprint_sha384
+                        )
+                        listing.listed_rooms_json = verified.listed_rooms
+                        listing.linked_portals_json = list(verified.linked_portals)
+                        listing.card_envelope_json = envelope_payload
+                        if verified.community_id is not None:
+                            listing.community_id = verified.community_id
+                        listing.total_occupants = total_occupants
+                        listing.open_seats = open_seats
+                        listing.search_text = search_text
+                        listing.issued_at = verified.issued_at
+                        listing.expires_at = verified.expires_at
+                        listing.verified_at = now
+                        listing.last_checkin_at = now
+                        listing.updated_at = now
+                        session.flush()
+
+                    _sync_mutual_edges_for_domain(session, verified.domain)
+
+                    if clear_contact:
+                        session.execute(
+                            delete(AdminContactInternal).where(
+                                AdminContactInternal.domain == verified.domain
+                            )
+                        )
+                        stored = False
+                    elif encrypted_contact is not None:
+                        ct, nonce = encrypted_contact
+                        contact_row = session.scalar(
+                            select(AdminContactInternal).where(
+                                AdminContactInternal.domain == verified.domain
+                            )
+                        )
+                        if contact_row is None:
+                            contact_row = AdminContactInternal(
+                                domain=verified.domain,
+                                contact_ciphertext=ct,
+                                contact_nonce=nonce,
+                                updated_at=now,
+                            )
+                            session.add(contact_row)
+                        else:
+                            contact_row.contact_ciphertext = ct
+                            contact_row.contact_nonce = nonce
+                            contact_row.updated_at = now
+                        stored = True
+
+                voucher_env: dict[str, Any] | None = None
+                roster_env: dict[str, Any] | None = None
+                if body.allow_constellation_dms:
+                    v_exp = now + cfg.NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS
+                    loc = session.get(ConstellationLocator, verified.domain)
+                    if loc is None:
+                        session.add(
+                            ConstellationLocator(
+                                domain=verified.domain,
+                                community_id=verified.community_id,
+                                api_base_url=verified.api_base_url,
+                                server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
+                                list_publicly=bool(body.list_publicly),
+                                allow_constellation_dms=True,
+                                source_nexus_id=identity.nexus_id,
+                                expires_at=v_exp,
+                                updated_at=now,
+                            )
+                        )
+                    else:
+                        loc.community_id = verified.community_id
+                        loc.api_base_url = verified.api_base_url
+                        loc.server_sig_fingerprint_sha384 = verified.server_sig_fingerprint_sha384
+                        loc.list_publicly = bool(body.list_publicly)
+                        loc.allow_constellation_dms = True
+                        loc.source_nexus_id = identity.nexus_id
+                        loc.expires_at = v_exp
+                        loc.updated_at = now
+                    voucher_env = sign_constellation_voucher(
+                        issuer_priv=identity.sig_private_key,
+                        issuer_nexus_id=identity.nexus_id,
+                        issuer_nexus_url=identity.nexus_url,
+                        domain=verified.domain,
+                        community_id=verified.community_id,
+                        api_base_url=verified.api_base_url,
+                        server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
+                        issued_at=now,
+                        expires_at=v_exp,
+                    )
+                    roster_env = build_signed_mesh_roster(session, identity, now=now)
 
                 session.commit()
-                return stored
+                return stored, voucher_env, roster_env
 
-        contact_stored = await asyncio.to_thread(_upsert_listing)
+        contact_stored, voucher_env, roster_env = await asyncio.to_thread(_upsert_listing)
         if not callback_verified:
             ownership_cache.set(
                 verified.domain,
@@ -1488,13 +1787,17 @@ def create_app(
                 verified.server_sig_public_key,
                 now,
             )
-        snapshot_cache.invalidate_all()
+        if body.list_publicly:
+            snapshot_cache.invalidate_all()
         return CheckinResponse(
+            status="listed" if body.list_publicly else "vouched",
             domain=verified.domain,
             expires_at=format_utc_iso(verified.expires_at),
             verified_at=now,
             admin_contact_stored=contact_stored,
             community_id=verified.community_id,
+            voucher=voucher_env,
+            mesh_roster=roster_env,
         )
 
     @app.post("/api/v1/nexus/migrate", response_model=MigrationResponse, tags=["directory"])
@@ -2552,6 +2855,24 @@ def create_app(
             listing.delist_reason = body.reason.strip()
             listing.updated_at = now
             _remove_mutual_edges_for_domain(session, norm_domain)
+            identity: LoadedNexusIdentity = request.app.state.nexus_identity
+            tomb = session.get(ConstellationBanTombstone, norm_domain)
+            if tomb is None:
+                session.add(
+                    ConstellationBanTombstone(
+                        domain=norm_domain,
+                        reason=listing.delist_reason,
+                        source_nexus_id=identity.nexus_id,
+                        delisted_at=now,
+                    )
+                )
+            else:
+                tomb.reason = listing.delist_reason
+                tomb.source_nexus_id = identity.nexus_id
+                tomb.delisted_at = now
+            session.execute(
+                delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
+            )
             session.commit()
             reason = listing.delist_reason
         ownership_cache.invalidate(norm_domain)

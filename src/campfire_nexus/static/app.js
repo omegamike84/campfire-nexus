@@ -213,6 +213,111 @@
     }
   }
 
+  function formatAge(unixSec, nowSec) {
+    if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) {
+      return "never";
+    }
+    const delta = Math.max(0, Math.floor(nowSec - unixSec));
+    if (delta < 60) return delta + "s ago";
+    if (delta < 3600) return Math.floor(delta / 60) + "m ago";
+    if (delta < 86400) return Math.floor(delta / 3600) + "h ago";
+    return Math.floor(delta / 86400) + "d ago";
+  }
+
+  function renderMeshStatus(data) {
+    const selfBox = document.getElementById("constellation-self");
+    const peersGrid = document.getElementById("constellation-peers");
+    const countBadge = document.getElementById("constellation-count");
+    const statusEl = document.getElementById("constellation-status");
+    if (!selfBox || !peersGrid) return;
+
+    clear(selfBox);
+    clear(peersGrid);
+
+    const self = data && data.self_node ? data.self_node : null;
+    if (self) {
+      const head = el("div", "server-card-head");
+      const titleBox = el("div");
+      titleBox.appendChild(el("h3", "", self.title || "This Supernode"));
+      titleBox.appendChild(el("div", "domain", self.url || ""));
+      head.appendChild(titleBox);
+      head.appendChild(el("span", "badge badge-open", "Self"));
+      selfBox.appendChild(head);
+
+      const fpRow = el("div", "mesh-fp-row");
+      const fpText = el("code", "domain", self.nexus_id ? String(self.nexus_id).slice(0, 32) + "..." : "");
+      fpText.title = self.nexus_id || "";
+      fpRow.appendChild(fpText);
+      if (self.nexus_id && navigator.clipboard) {
+        const copyBtn = el("button", "btn btn-secondary btn-xs", "Copy PQ Fingerprint");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", function () {
+          navigator.clipboard.writeText(String(self.nexus_id)).then(function () {
+            copyBtn.textContent = "Copied";
+            window.setTimeout(function () { copyBtn.textContent = "Copy PQ Fingerprint"; }, 2000);
+          }).catch(function () {});
+        });
+        fpRow.appendChild(copyBtn);
+      }
+      selfBox.appendChild(fpRow);
+    }
+
+    const peers = Array.isArray(data && data.peers) ? data.peers : [];
+    const nowSec = typeof data.generated_at === "number" ? data.generated_at : Math.floor(Date.now() / 1000);
+    if (countBadge) {
+      countBadge.textContent = peers.length + (peers.length === 1 ? " peer" : " peers");
+    }
+    if (peers.length === 0) {
+      if (statusEl) statusEl.textContent = "No peer supernodes configured yet (standalone mode).";
+      return;
+    }
+    if (statusEl) statusEl.textContent = "";
+
+    for (const peer of peers) {
+      const card = el("article", "server-card");
+      const head = el("div", "server-card-head");
+      const titleBox = el("div");
+      titleBox.appendChild(el("h3", "", peer.url || "Peer Supernode"));
+      const fpShort = peer.nexus_id ? String(peer.nexus_id).slice(0, 20) + "..." : "";
+      titleBox.appendChild(el("div", "domain", fpShort));
+      head.appendChild(titleBox);
+
+      const st = peer.status === "online" ? "online" : peer.status === "degraded" ? "degraded" : "unreachable";
+      const stClass = st === "online" ? "badge badge-open" : st === "degraded" ? "badge badge-degraded" : "badge badge-unreachable";
+      head.appendChild(el("span", stClass, st));
+      card.appendChild(head);
+
+      const meta = el("div", "tag-row");
+      meta.appendChild(el("span", "tag", "Sync: " + formatAge(peer.last_sync_at, nowSec)));
+      if (typeof peer.latency_ms === "number") {
+        meta.appendChild(el("span", "tag", peer.latency_ms + " ms"));
+      }
+      meta.appendChild(el("span", "tag", peer.accept_failover ? "Failover Ready" : "Sync Only"));
+      card.appendChild(meta);
+
+      peersGrid.appendChild(card);
+    }
+  }
+
+  async function loadMeshStatus() {
+    const statusEl = document.getElementById("constellation-status");
+    try {
+      const resp = await fetch("/api/v1/nexus/mesh/status", {
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) {
+        return;
+      }
+      const data = await resp.json();
+      renderMeshStatus(data);
+    } catch (_err) {
+      if (statusEl) {
+        statusEl.textContent = "Unable to load Constellation mesh status.";
+        statusEl.className = "muted status-error";
+      }
+    }
+  }
+
   async function loadTelemetry() {
     try {
       const resp = await fetch("/api/v1/nexus/telemetry/summary", {
@@ -277,6 +382,7 @@
     });
 
     loadDirectory({});
+    loadMeshStatus();
     loadTelemetry();
   });
 })();

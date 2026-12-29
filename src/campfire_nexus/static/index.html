@@ -19,6 +19,7 @@
       </div>
       <nav class="header-nav" aria-label="Primary">
         <a href="#directory">Directory</a>
+        <a href="#constellation">Constellation</a>
         <a href="#telemetry">Telemetry</a>
         <a href="#report">Report Abuse</a>
       </nav>
@@ -59,6 +60,16 @@
         <h3>Mutual Portal Trails</h3>
         <ul id="edges-list" class="edges-list"></ul>
       </div>
+    </section>
+
+    <section id="constellation" class="panel" aria-labelledby="constellation-heading">
+      <div class="section-head">
+        <h2 id="constellation-heading">Constellation Supernode Mesh</h2>
+        <span id="constellation-count" class="badge badge-muted">0 peers</span>
+      </div>
+      <div id="constellation-self" class="server-card"></div>
+      <p id="constellation-status" class="muted" role="status"></p>
+      <div id="constellation-peers" class="server-grid" aria-live="polite"></div>
     </section>
 
     <section id="telemetry" class="panel" aria-labelledby="telemetry-heading">

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import re
 from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
@@ -57,6 +59,53 @@ def parse_trusted_proxy_cidrs(raw: str | tuple[str, ...] | list[str]) -> tuple[I
     return tuple(result)
 
 
+_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
+MAX_NEXUS_PEERS = 16
+
+
+def parse_nexus_peers(
+    raw: str | list[dict[str, object]] | tuple[dict[str, object], ...],
+) -> tuple[dict[str, object], ...]:
+    """Parse and validate NEXUS_PEERS JSON list of trusted sibling supernodes."""
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return ()
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"NEXUS_PEERS must be valid JSON array: {exc}") from exc
+    else:
+        parsed = list(raw)
+    if not isinstance(parsed, list):
+        raise ValueError("NEXUS_PEERS must be a JSON array")
+    if len(parsed) > MAX_NEXUS_PEERS:
+        raise ValueError(f"NEXUS_PEERS supports at most {MAX_NEXUS_PEERS} peers")
+    seen_ids: set[str] = set()
+    result: list[dict[str, object]] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            raise ValueError("Each NEXUS_PEERS entry must be an object")
+        url = str(entry.get("url", "")).strip().rstrip("/")
+        nexus_id = str(entry.get("nexus_id", "")).strip().lower()
+        accept_failover = bool(entry.get("accept_failover", True))
+        if not url or not (url.startswith("https://") or url.startswith("http://")):
+            raise ValueError(f"Invalid peer url in NEXUS_PEERS: {url!r}")
+        if not _HEX96_RE.fullmatch(nexus_id):
+            raise ValueError(f"NEXUS_PEERS nexus_id must be 96 lowercase hex chars: {nexus_id!r}")
+        if nexus_id in seen_ids:
+            continue
+        seen_ids.add(nexus_id)
+        result.append(
+            {
+                "url": url,
+                "nexus_id": nexus_id,
+                "accept_failover": accept_failover,
+            }
+        )
+    return tuple(result)
+
+
 class NexusSettings(BaseSettings):
     """Environment-driven settings for Campfire Nexus."""
 
@@ -91,6 +140,12 @@ class NexusSettings(BaseSettings):
     NEXUS_RATE_LIMIT_REPORT_PER_MINUTE: int = Field(default=15, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_UNLIST_PER_MINUTE: int = Field(default=20, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE: int = Field(default=5, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_RESOLVE_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_MESH_SYNC_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
+    NEXUS_PUBLIC_URL: str = ""
+    NEXUS_PEERS: str = ""
+    NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS: int = Field(default=21600, ge=300, le=43200)
+    NEXUS_MESH_SYNC_INTERVAL_SECONDS: float = Field(default=60.0, ge=2.0, le=3600.0)
     telemetry_daily_quota_per_ip: int = Field(
         default=24,
         ge=0,
@@ -129,6 +184,12 @@ class NexusSettings(BaseSettings):
         parse_trusted_proxy_cidrs(value)
         return value.strip()
 
+    @field_validator("NEXUS_PEERS")
+    @classmethod
+    def _validate_nexus_peers(cls, value: str) -> str:
+        parse_nexus_peers(value)
+        return value.strip()
+
     @model_validator(mode="after")
     def _validate_production_guardrails(self) -> NexusSettings:
         if self.NEXUS_ENVIRONMENT == "production":
@@ -157,3 +218,19 @@ class NexusSettings(BaseSettings):
     @property
     def trusted_proxy_cidrs_tuple(self) -> tuple[IPNetwork, ...]:
         return parse_trusted_proxy_cidrs(self.NEXUS_TRUSTED_PROXY_CIDRS)
+
+    @property
+    def peers_tuple(self) -> tuple[dict[str, object], ...]:
+        return parse_nexus_peers(self.NEXUS_PEERS)
+
+    @model_validator(mode="after")
+    def _validate_peer_https_in_prod(self) -> NexusSettings:
+        if self.NEXUS_ENVIRONMENT == "production":
+            for peer in self.peers_tuple:
+                if not str(peer["url"]).startswith("https://"):
+                    raise ValueError("NEXUS_PEERS entries must use https:// in production")
+            if self.NEXUS_PUBLIC_URL.strip() and not self.NEXUS_PUBLIC_URL.strip().startswith(
+                "https://"
+            ):
+                raise ValueError("NEXUS_PUBLIC_URL must use https:// in production")
+        return self
