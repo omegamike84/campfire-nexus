@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import re
@@ -23,6 +24,7 @@ from campfire_nexus.constellation import (
     hash_sync_nonce,
     sign_constellation_mesh_roster,
     sign_mesh_sync_payload,
+    verify_locator_attestation,
     verify_mesh_sync_payload,
 )
 from campfire_nexus.models import (
@@ -226,12 +228,20 @@ def build_signed_mesh_roster(
     )
 
 
+def is_domain_banned(session: Session, domain: str) -> bool:
+    """Return True iff the domain has an active (un-relisted) ban tombstone."""
+    tomb = session.get(ConstellationBanTombstone, domain)
+    if tomb is None:
+        return False
+    return tomb.relisted_at is None or int(tomb.delisted_at) > int(tomb.relisted_at)
+
+
 def export_sync_records(
     session: Session,
     *,
     now: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Export tombstones and active locators for Nexus-to-Nexus sync."""
+    """Export tombstones (incl. LWW relisted_at) and active locators for mesh sync."""
     tomb_rows = session.scalars(
         select(ConstellationBanTombstone)
         .order_by(ConstellationBanTombstone.delisted_at.desc())
@@ -242,6 +252,7 @@ def export_sync_records(
             "domain": t.domain,
             "reason": t.reason,
             "delisted_at": int(t.delisted_at),
+            "relisted_at": int(t.relisted_at) if t.relisted_at is not None else None,
         }
         for t in tomb_rows
     ]
@@ -254,16 +265,19 @@ def export_sync_records(
         .order_by(ConstellationLocator.updated_at.desc())
         .limit(1000)
     ).all()
-    locators = [
-        {
+    locators: list[dict[str, Any]] = []
+    for loc in loc_rows:
+        item: dict[str, Any] = {
             "domain": loc.domain,
             "community_id": loc.community_id,
             "api_base_url": loc.api_base_url,
             "server_sig_fingerprint_sha384": loc.server_sig_fingerprint_sha384,
             "expires_at": int(loc.expires_at),
         }
-        for loc in loc_rows
-    ]
+        if loc.locator_attestation_json:
+            with contextlib.suppress(TypeError, json.JSONDecodeError):
+                item["locator_attestation"] = json.loads(loc.locator_attestation_json)
+        locators.append(item)
     return tombstones, locators
 
 
@@ -287,6 +301,7 @@ def merge_sync_records(
         domain = str(item.get("domain", "")).strip().lower()
         reason = str(item.get("reason", "delisted_by_peer")).strip()[:512] or "delisted_by_peer"
         delisted_at = item.get("delisted_at")
+        relisted_at = item.get("relisted_at")
         if (
             not domain
             or not isinstance(delisted_at, int)
@@ -294,6 +309,13 @@ def merge_sync_records(
             or delisted_at > max_delisted_at
         ):
             continue
+        if relisted_at is not None and (
+            not isinstance(relisted_at, int)
+            or isinstance(relisted_at, bool)
+            or relisted_at > max_delisted_at
+        ):
+            continue
+        incoming_latest = max(delisted_at, relisted_at if relisted_at is not None else 0)
         existing = session.get(ConstellationBanTombstone, domain)
         if existing is None:
             session.add(
@@ -302,16 +324,30 @@ def merge_sync_records(
                     reason=reason,
                     source_nexus_id=sender_nexus_id,
                     delisted_at=delisted_at,
+                    relisted_at=relisted_at,
                 )
             )
             accepted_tombs += 1
-        elif delisted_at > existing.delisted_at:
-            existing.reason = reason
-            existing.source_nexus_id = sender_nexus_id
-            existing.delisted_at = delisted_at
-            accepted_tombs += 1
-        # Enforce ban immediately by deleting any cached locator for this domain.
-        session.execute(delete(ConstellationLocator).where(ConstellationLocator.domain == domain))
+        else:
+            existing_latest = max(
+                int(existing.delisted_at),
+                int(existing.relisted_at) if existing.relisted_at is not None else 0,
+            )
+            if incoming_latest > existing_latest or (
+                incoming_latest == existing_latest
+                and relisted_at is None
+                and existing.relisted_at is not None
+            ):
+                existing.reason = reason
+                existing.source_nexus_id = sender_nexus_id
+                existing.delisted_at = delisted_at
+                existing.relisted_at = relisted_at
+                accepted_tombs += 1
+        # Enforce ban immediately iff the merged tombstone state is banned.
+        if is_domain_banned(session, domain):
+            session.execute(
+                delete(ConstellationLocator).where(ConstellationLocator.domain == domain)
+            )
 
     accepted_locs = 0
     for item in locators:
@@ -349,8 +385,28 @@ def merge_sync_records(
             or exp - now > _MAX_LOCATOR_SYNC_TTL
         ):
             continue
-        if session.get(ConstellationBanTombstone, domain) is not None:
+        if is_domain_banned(session, domain):
             continue
+        att_env = item.get("locator_attestation")
+        att_json: str | None = None
+        if att_env is not None:
+            try:
+                att = verify_locator_attestation(
+                    att_env,
+                    now=now,
+                    max_clock_skew_seconds=skew_seconds,
+                )
+            except CardVerificationError:
+                continue
+            if (
+                att["domain"].strip().lower() != domain
+                or att["api_base_url"].strip().rstrip("/") != api_url
+                or att["server_sig_fingerprint_sha384"].strip().lower() != fp
+                or (att.get("community_id") or None) != cid_clean
+                or int(att["expires_at"]) != exp
+            ):
+                continue
+            att_json = json.dumps(att_env, sort_keys=True, separators=(",", ":"))
         existing_loc = session.get(ConstellationLocator, domain)
         if existing_loc is None:
             session.add(
@@ -362,6 +418,7 @@ def merge_sync_records(
                     list_publicly=False,
                     allow_constellation_dms=True,
                     source_nexus_id=sender_nexus_id,
+                    locator_attestation_json=att_json,
                     expires_at=exp,
                     updated_at=now,
                 )
@@ -379,11 +436,19 @@ def merge_sync_records(
         ):
             # Never allow peer-gossiped locator to hijack an active directly-checked-in server.
             continue
-        elif exp > existing_loc.expires_at:
+        elif existing_loc.locator_attestation_json and att_json is None:
+            # Never overwrite a PQ-signed attested locator with an unsigned gossip record.
+            continue
+        elif exp > existing_loc.expires_at or (
+            att_json is not None and not existing_loc.locator_attestation_json
+        ):
             existing_loc.api_base_url = api_url
             existing_loc.server_sig_fingerprint_sha384 = fp
             existing_loc.community_id = cid_clean or existing_loc.community_id
             existing_loc.source_nexus_id = sender_nexus_id
+            existing_loc.locator_attestation_json = (
+                att_json or existing_loc.locator_attestation_json
+            )
             existing_loc.expires_at = exp
             existing_loc.updated_at = now
             accepted_locs += 1

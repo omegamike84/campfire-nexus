@@ -211,6 +211,7 @@ class ConstellationLocator(Base):
     list_publicly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     allow_constellation_dms: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    locator_attestation_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
@@ -227,6 +228,7 @@ class ConstellationBanTombstone(Base):
     reason: Mapped[str] = mapped_column(String(512), nullable=False, default="delisted_by_operator")
     source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)
     delisted_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    relisted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
 
 
 class MeshSyncReplayNonce(Base):

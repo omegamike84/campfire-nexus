@@ -51,6 +51,7 @@ COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1
 CONSTELLATION_VOUCHER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-voucher-v1|"
 CONSTELLATION_ROSTER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-roster-v1|"
 CONSTELLATION_MESH_SYNC_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-mesh-sync-v1|"
+CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-locator-v1|"
 NEXUS_IDENTITY_INFO: Final[bytes] = b"campfire-nexus-identity-v1"
 NEXUS_CONTACT_INFO: Final[bytes] = b"campfire-nexus-contact-v1"
 NEXUS_CONTACT_HKDF_SALT: Final[bytes] = b"campfire-nexus-v1"

@@ -8,6 +8,7 @@ import re
 from typing import Any, Final
 
 from campfire_nexus.pqc import (
+    CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
     CONSTELLATION_MESH_SYNC_SIG_DOMAIN,
     CONSTELLATION_ROSTER_SIG_DOMAIN,
     CONSTELLATION_VOUCHER_SIG_DOMAIN,
@@ -304,3 +305,95 @@ def verify_mesh_sync_payload(
 
 def hash_sync_nonce(sender_nexus_id: str, nonce: str) -> str:
     return hashlib.sha384(f"{sender_nexus_id}|{nonce}".encode()).hexdigest()
+
+
+def sign_locator_attestation(
+    *,
+    server_priv: bytes,
+    server_sig_pub: bytes,
+    domain: str,
+    community_id: str | None,
+    api_base_url: str,
+    issued_at: int,
+    expires_at: int,
+) -> dict[str, Any]:
+    """Create a compact PQ-signed server locator attestation for Nexus mesh sync."""
+    fp = sig_fingerprint_sha384(server_sig_pub).hex()
+    att: dict[str, Any] = {
+        "v": 1,
+        "domain": domain.strip().lower(),
+        "community_id": community_id.strip().lower() if community_id else None,
+        "api_base_url": api_base_url.strip().rstrip("/"),
+        "server_sig_pub": base64.b64encode(server_sig_pub).decode("ascii"),
+        "server_sig_fingerprint_sha384": fp,
+        "issued_at": int(issued_at),
+        "expires_at": int(expires_at),
+    }
+    sig = hybrid_sign(
+        server_priv,
+        canonical_json_compact(att),
+        CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+    )
+    return {
+        "attestation": att,
+        "signature": base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def verify_locator_attestation(
+    envelope: dict[str, Any],
+    *,
+    now: int,
+    max_clock_skew_seconds: int = 300,
+) -> dict[str, Any]:
+    """Verify a PQ-signed server locator attestation."""
+    from urllib.parse import urlsplit
+
+    if not isinstance(envelope, dict):
+        raise CardVerificationError("Locator attestation envelope must be an object")
+    att = envelope.get("attestation")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(att, dict):
+        raise CardVerificationError("Locator attestation payload must be an object")
+    if att.get("v") != 1:
+        raise CardVerificationError("Unsupported locator attestation version")
+    domain = att.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        raise CardVerificationError("Locator attestation domain must be non-empty")
+    norm_domain = domain.strip().lower().rstrip(".")
+    api_url = _norm_url(att.get("api_base_url", ""), "attestation.api_base_url")
+    api_host = (urlsplit(api_url).hostname or "").strip().lower().rstrip(".")
+    if not api_host or (api_host != norm_domain and not api_host.endswith(f".{norm_domain}")):
+        raise CardVerificationError("Locator attestation api_base_url host mismatch")
+    cid = att.get("community_id")
+    if cid is not None and (not isinstance(cid, str) or not _HEX96_RE.fullmatch(cid)):
+        raise CardVerificationError("Invalid locator attestation community_id")
+    pub_raw = decode_b64_exact(
+        att.get("server_sig_pub"), HYBRID_SIG_PUB_LEN, "attestation.server_sig_pub"
+    )
+    fp = att.get("server_sig_fingerprint_sha384")
+    if not isinstance(fp, str) or not _HEX96_RE.fullmatch(fp):
+        raise CardVerificationError("Invalid locator attestation fingerprint")
+    if sig_fingerprint_sha384(pub_raw).hex() != fp:
+        raise CardVerificationError("Locator attestation pubkey does not match fingerprint")
+    issued_at = att.get("issued_at")
+    expires_at = att.get("expires_at")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise CardVerificationError("attestation.issued_at must be an integer")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise CardVerificationError("attestation.expires_at must be an integer")
+    if expires_at <= issued_at or expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS:
+        raise CardVerificationError("Invalid locator attestation TTL bounds")
+    if issued_at > now + max_clock_skew_seconds:
+        raise CardVerificationError("Locator attestation issued_at is too far in the future")
+    if expires_at < now - max_clock_skew_seconds:
+        raise CardVerificationError("Locator attestation has expired")
+    sig_bytes = decode_b64_exact(sig_b64, HYBRID_SIG_LEN, "attestation.signature")
+    if not sig_verify(
+        pub_raw,
+        canonical_json_compact(att),
+        sig_bytes,
+        domain_prefix=CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+    ):
+        raise CardVerificationError("Invalid locator attestation hybrid signature")
+    return att

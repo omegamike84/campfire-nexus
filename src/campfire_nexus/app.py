@@ -33,6 +33,7 @@ from campfire_nexus.config import NexusSettings
 from campfire_nexus.constellation import (
     sign_constellation_voucher,
     sign_mesh_sync_payload,
+    verify_locator_attestation,
     verify_mesh_sync_payload,
 )
 from campfire_nexus.mesh_service import (
@@ -42,6 +43,7 @@ from campfire_nexus.mesh_service import (
     build_signed_mesh_roster,
     ensure_nexus_identity_and_peers,
     export_sync_records,
+    is_domain_banned,
     merge_sync_records,
     prune_constellation_records,
     record_mesh_replay_nonce,
@@ -1332,7 +1334,7 @@ def create_app(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="locator_not_found",
                 )
-            if session.get(ConstellationBanTombstone, row.domain) is not None:
+            if is_domain_banned(session, row.domain):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="domain_delisted",
@@ -1516,7 +1518,7 @@ def create_app(
 
         def _check_preconditions() -> None:
             with sf() as session:
-                if session.get(ConstellationBanTombstone, verified.domain) is not None:
+                if is_domain_banned(session, verified.domain):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
@@ -1601,10 +1603,39 @@ def create_app(
             "signature": verified.signature_b64,
         }
 
+        locator_att_json: str | None = None
+        if body.allow_constellation_dms and body.locator_attestation is not None:
+            try:
+                att = await asyncio.to_thread(
+                    verify_locator_attestation,
+                    body.locator_attestation,
+                    now=now,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                )
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"invalid_locator_attestation: {exc}",
+                ) from exc
+            if (
+                att["domain"].strip().lower() != verified.domain
+                or att["api_base_url"].strip().rstrip("/") != verified.api_base_url.rstrip("/")
+                or att["server_sig_fingerprint_sha384"].strip().lower()
+                != verified.server_sig_fingerprint_sha384.lower()
+                or (att.get("community_id") or None) != (verified.community_id or None)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="invalid_locator_attestation: card mismatch",
+                )
+            locator_att_json = json.dumps(
+                body.locator_attestation, sort_keys=True, separators=(",", ":")
+            )
+
         def _upsert_listing() -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
             identity: LoadedNexusIdentity = request.app.state.nexus_identity
             with sf() as session:
-                if session.get(ConstellationBanTombstone, verified.domain) is not None:
+                if is_domain_banned(session, verified.domain):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
@@ -1787,6 +1818,7 @@ def create_app(
                                 list_publicly=bool(body.list_publicly),
                                 allow_constellation_dms=True,
                                 source_nexus_id=identity.nexus_id,
+                                locator_attestation_json=locator_att_json,
                                 expires_at=v_exp,
                                 updated_at=now,
                             )
@@ -1798,6 +1830,7 @@ def create_app(
                         loc.list_publicly = bool(body.list_publicly)
                         loc.allow_constellation_dms = True
                         loc.source_nexus_id = identity.nexus_id
+                        loc.locator_attestation_json = locator_att_json
                         loc.expires_at = v_exp
                         loc.updated_at = now
                     voucher_env = sign_constellation_voucher(
@@ -2157,7 +2190,7 @@ def create_app(
 
         def _load_listing_key() -> tuple[bytes | None, str | None, str | None]:
             with sf() as session:
-                if session.get(ConstellationBanTombstone, norm_domain) is not None:
+                if is_domain_banned(session, norm_domain):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
@@ -2231,7 +2264,7 @@ def create_app(
 
         def _commit_unlist() -> None:
             with sf() as session:
-                if session.get(ConstellationBanTombstone, norm_domain) is not None:
+                if is_domain_banned(session, norm_domain):
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
@@ -2971,12 +3004,13 @@ def create_app(
                         reason=reason,
                         source_nexus_id=identity.nexus_id,
                         delisted_at=now,
+                        relisted_at=None,
                     )
                 )
             else:
                 tomb.reason = reason
                 tomb.source_nexus_id = identity.nexus_id
-                tomb.delisted_at = now
+                tomb.delisted_at = max(now, int(tomb.relisted_at or 0) + 1)
             session.execute(
                 delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
             )
@@ -3027,7 +3061,9 @@ def create_app(
                 session.flush()
                 _sync_mutual_edges_for_domain(session, norm_domain)
             if tomb is not None:
-                session.delete(tomb)
+                identity: LoadedNexusIdentity = request.app.state.nexus_identity
+                tomb.relisted_at = max(now, int(tomb.delisted_at) + 1)
+                tomb.source_nexus_id = identity.nexus_id
             session.commit()
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()

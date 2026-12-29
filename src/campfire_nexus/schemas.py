@@ -21,6 +21,7 @@ class CheckinRequest(BaseModel):
     admin_contact: str | None = Field(default=None, max_length=254)
     list_publicly: bool = True
     allow_constellation_dms: bool = False
+    locator_attestation: dict[str, Any] | None = None
 
     @field_validator("admin_contact")
     @classmethod
