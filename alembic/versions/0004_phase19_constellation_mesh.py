@@ -39,7 +39,12 @@ def upgrade() -> None:
         sa.Column("last_sync_at", sa.BigInteger(), nullable=True),
         sa.Column("last_heartbeat_at", sa.BigInteger(), nullable=True),
         sa.Column("latency_ms", sa.Integer(), nullable=True),
-        sa.Column("consecutive_failures", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "consecutive_failures",
+            sa.Integer(),
+            nullable=False,
+            server_default=sa.text("0"),
+        ),
         sa.Column("last_error", sa.String(length=256), nullable=True),
     )
 

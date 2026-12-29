@@ -602,3 +602,167 @@ def test_unlisted_locator_revocation_admin_delist_and_body_limits(tmp_path: Path
             ).status_code
             == 413
         )
+
+
+def test_h1_optout_removes_listing_relist_clears_tombstone_and_sync_guards(
+    tmp_path: Path,
+) -> None:
+    """Wave H1 regression: public->unlisted removes DirectoryListing, admin relist
+    clears ConstellationBanTombstone, and mesh sync rejects hijacked/future entries."""
+    now = 1_798_500_000
+    client_http = _MockMeshClient()
+    srv_pub, srv_priv = generate_hybrid_sig_keypair()
+    srv_fp = sig_fingerprint_sha384(srv_pub).hex()
+    domain = "switch.campfire.test"
+    client_http.well_known[f"https://{domain}/api/v1/info"] = {
+        "home_domain": domain,
+        "federation_enabled": True,
+        "server_sig_public_key": base64.b64encode(srv_pub).decode("ascii"),
+        "server_sig_fingerprint_sha384": srv_fp,
+        "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+    }
+    peer_pub, peer_priv = generate_hybrid_sig_keypair()
+    peer_id = sig_fingerprint_sha384(peer_pub).hex()
+    peer_url = "https://nexus-peer.example.org"
+    client_http.infos[f"{peer_url}/api/v1/nexus/info"] = {
+        "nexus_id": peer_id,
+        "nexus_url": peer_url,
+        "nexus_sig_public_key": base64.b64encode(peer_pub).decode("ascii"),
+    }
+    cfg = NexusSettings(
+        NEXUS_DATABASE_URL=f"sqlite:///{tmp_path / 'h1.db'}",
+        NEXUS_SECRET_KEY=TEST_SECRET,
+        NEXUS_ADMIN_TOKEN=TEST_ADMIN,
+        NEXUS_ENVIRONMENT="development",
+        NEXUS_AUTO_CREATE_TABLES=True,
+        NEXUS_PUBLIC_URL="https://nexus-main.example.org",
+        NEXUS_PEERS=json.dumps([{"nexus_id": peer_id, "url": peer_url, "accept_failover": True}]),
+        NEXUS_DOMAIN_ALLOWLIST=f"{domain},nexus-peer.example.org",
+        NEXUS_ALLOW_INSECURE_HTTP=False,
+        NEXUS_MESH_SYNC_INTERVAL_SECONDS=3600,
+    )
+    app = create_app(settings=cfg, http_client=client_http, now_fn=lambda: now)
+    with TestClient(app) as tc:
+        card, sig = _make_signed_card(
+            domain=domain,
+            api_base_url=f"https://{domain}",
+            now=now,
+            server_pub=srv_pub,
+            server_priv=srv_priv,
+        )
+        # 1. Public check-in appears in /directory.
+        assert (
+            tc.post(
+                "/api/v1/nexus/checkin",
+                json={
+                    "card": card,
+                    "signature": sig,
+                    "list_publicly": True,
+                    "allow_constellation_dms": True,
+                },
+            ).status_code
+            == 200
+        )
+        assert domain in tc.get("/api/v1/nexus/directory").text
+
+        # 2. Switch to unlisted (list_publicly=False) -> immediately removed from /directory.
+        assert (
+            tc.post(
+                "/api/v1/nexus/checkin",
+                json={
+                    "card": card,
+                    "signature": sig,
+                    "list_publicly": False,
+                    "allow_constellation_dms": True,
+                },
+            ).status_code
+            == 200
+        )
+        assert domain not in tc.get("/api/v1/nexus/directory").text
+        assert tc.get(f"/api/v1/nexus/resolve/{domain}").status_code == 200
+
+        # 3. Mesh sync rejects future delisted_at, mismatched api_host, and local override.
+        bad_sync = sign_mesh_sync_payload(
+            sender_priv=peer_priv,
+            sender_nexus_id=peer_id,
+            sender_nexus_url=peer_url,
+            timestamp=now,
+            nonce="h1syncnonce1234567890",
+            delisted_tombstones=[
+                {
+                    "domain": "future.campfire.test",
+                    "reason": "clock_poison",
+                    "delisted_at": now + 999999,
+                }
+            ],
+            locators=[
+                {
+                    "domain": domain,
+                    "api_base_url": "https://attacker.evil.example",
+                    "server_sig_fingerprint_sha384": "ff" * 48,
+                    "expires_at": now + 3600,
+                },
+                {
+                    "domain": domain,
+                    "api_base_url": f"https://sub.{domain}",
+                    "server_sig_fingerprint_sha384": "ee" * 48,
+                    "expires_at": now + 36000,
+                },
+                {
+                    "domain": "toolong.campfire.test",
+                    "api_base_url": "https://toolong.campfire.test",
+                    "server_sig_fingerprint_sha384": "dd" * 48,
+                    "expires_at": now + 86400 * 3,
+                },
+            ],
+        )
+        r_sync = tc.post("/api/v1/nexus/mesh/sync", json=bad_sync)
+        assert r_sync.status_code == 200, r_sync.text
+        assert r_sync.json()["accepted_tombstones"] == 0
+        assert r_sync.json()["accepted_locators"] == 0
+        # Local direct check-in remains untouched!
+        assert (
+            tc.get(f"/api/v1/nexus/resolve/{domain}").json()["api_base_url"]
+            == f"https://{domain}"
+        )
+
+        # 4. Admin delist -> admin relist removes ConstellationBanTombstone & restores /checkin.
+        assert (
+            tc.post(
+                f"/api/v1/nexus/admin/listings/{domain}/delist",
+                headers={"Authorization": f"Bearer {TEST_ADMIN}"},
+                json={"reason": "temp"},
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                "/api/v1/nexus/checkin",
+                json={
+                    "card": card,
+                    "signature": sig,
+                    "list_publicly": False,
+                    "allow_constellation_dms": True,
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            tc.post(
+                f"/api/v1/nexus/admin/listings/{domain}/relist",
+                headers={"Authorization": f"Bearer {TEST_ADMIN}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            tc.post(
+                "/api/v1/nexus/checkin",
+                json={
+                    "card": card,
+                    "signature": sig,
+                    "list_publicly": False,
+                    "allow_constellation_dms": True,
+                },
+            ).status_code
+            == 200
+        )

@@ -1032,9 +1032,12 @@ def create_app(
         async def _mesh_sync_loop() -> None:
             if not cfg.peers_tuple:
                 return
+            first_tick = True
             while True:
-                try:
+                if not first_tick:
                     await asyncio.sleep(cfg.NEXUS_MESH_SYNC_INTERVAL_SECONDS)
+                first_tick = False
+                try:
                     await sync_constellation_mesh_once(app.state, now=int(clock()))
                 except asyncio.CancelledError:
                     raise
@@ -1440,6 +1443,8 @@ def create_app(
                     locators=verified["locators"],
                     now=now,
                     require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
+                    local_nexus_id=identity.nexus_id,
+                    skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
                 )
                 out_tombs, out_locs = export_sync_records(session, now=now)
                 session.commit()
@@ -1753,6 +1758,19 @@ def create_app(
                             contact_row.contact_nonce = nonce
                             contact_row.updated_at = now
                         stored = True
+                else:
+                    # Opted out of public listing: drop active DirectoryListing immediately.
+                    existing_pub = session.scalar(
+                        select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
+                    )
+                    if existing_pub is not None:
+                        if existing_pub.status == "delisted":
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="domain_delisted",
+                            )
+                        _remove_mutual_edges_for_domain(session, verified.domain)
+                        session.delete(existing_pub)
 
                 voucher_env: dict[str, Any] | None = None
                 roster_env: dict[str, Any] | None = None
@@ -1813,8 +1831,7 @@ def create_app(
                 verified.server_sig_public_key,
                 now,
             )
-        if body.list_publicly:
-            snapshot_cache.invalidate_all()
+        snapshot_cache.invalidate_all()
         return CheckinResponse(
             status="listed" if body.list_publicly else "vouched",
             domain=verified.domain,
@@ -2080,6 +2097,22 @@ def create_app(
                         )
                     )
 
+                # Keep ConstellationLocator aligned with migrated domain/URL.
+                if domain_changed:
+                    session.execute(
+                        delete(ConstellationLocator).where(
+                            ConstellationLocator.domain == verified.old_domain
+                        )
+                    )
+                if verified.community_id is not None:
+                    loc_m = session.scalar(
+                        select(ConstellationLocator).where(
+                            ConstellationLocator.community_id == verified.community_id
+                        )
+                    )
+                    if loc_m is not None:
+                        loc_m.api_base_url = verified.new_api_base_url
+                        loc_m.updated_at = now
                 # Do not rewrite peer servers' signed linked_portals_json or synthesize
                 # unverified mutual edges before those peers check in with a signed card
                 # attesting to verified.new_domain.
@@ -2122,24 +2155,59 @@ def create_app(
 
         sf = _session_factory(request)
 
-        def _load_listing_key() -> bytes:
+        def _load_listing_key() -> tuple[bytes | None, str | None, str | None]:
             with sf() as session:
-                listing = session.scalar(
-                    select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
-                )
-                if listing is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail="listing_not_found",
-                    )
-                if listing.status == "delisted":
+                if session.get(ConstellationBanTombstone, norm_domain) is not None:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
                     )
-                return bytes(listing.server_sig_public_key)
+                listing = session.scalar(
+                    select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
+                )
+                loc = session.get(ConstellationLocator, norm_domain)
+                if listing is None and loc is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="listing_not_found",
+                    )
+                if listing is not None and listing.status == "delisted":
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="domain_delisted",
+                    )
+                if listing is not None:
+                    return bytes(listing.server_sig_public_key), None, None
+                assert loc is not None
+                return None, str(loc.api_base_url), str(loc.server_sig_fingerprint_sha384)
 
-        stored_sig_pub = await asyncio.to_thread(_load_listing_key)
+        stored_sig_pub, loc_url, loc_fp = await asyncio.to_thread(_load_listing_key)
+        if stored_sig_pub is None:
+            assert loc_url and loc_fp
+            try:
+                info_resp = await callback_client.get(
+                    f"{loc_url.rstrip('/')}/api/v1/info",
+                    headers={"Accept": "application/json"},
+                    allowlist=cfg.allowlist_tuple,
+                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+                )
+                if info_resp.status_code != 200:
+                    raise NexusTransportError(f"info HTTP {info_resp.status_code}")
+                info_obj = json.loads(info_resp.content.decode("utf-8"))
+                fetched_pub = decode_b64_exact(
+                    info_obj.get("server_sig_public_key"),
+                    HYBRID_SIG_PUB_LEN,
+                    "server_sig_public_key",
+                )
+                if sig_fingerprint_sha384(fetched_pub).hex() != loc_fp.lower():
+                    raise CardVerificationError("pubkey_mismatch")
+                stored_sig_pub = fetched_pub
+            except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"unlist_origin_verify_failed: {exc}",
+                ) from exc
 
         try:
             async with pqc_verify_sem:
@@ -2163,15 +2231,21 @@ def create_app(
 
         def _commit_unlist() -> None:
             with sf() as session:
+                if session.get(ConstellationBanTombstone, norm_domain) is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="domain_delisted",
+                    )
                 listing = session.scalar(
                     select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
                 )
-                if listing is None:
+                loc = session.get(ConstellationLocator, norm_domain)
+                if listing is None and loc is None:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail="listing_not_found",
                     )
-                if listing.status == "delisted":
+                if listing is not None and listing.status == "delisted":
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
@@ -2203,7 +2277,11 @@ def create_app(
                     )
                 )
                 _remove_mutual_edges_for_domain(session, norm_domain)
-                session.delete(listing)
+                session.execute(
+                    delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
+                )
+                if listing is not None:
+                    session.delete(listing)
                 session.commit()
 
         await asyncio.to_thread(_commit_unlist)
@@ -2936,16 +3014,20 @@ def create_app(
             listing = session.scalar(
                 select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
             )
-            if listing is None:
+            tomb = session.get(ConstellationBanTombstone, norm_domain)
+            if listing is None and tomb is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="listing_not_found",
                 )
-            listing.status = "active"
-            listing.delist_reason = None
-            listing.updated_at = now
-            session.flush()
-            _sync_mutual_edges_for_domain(session, norm_domain)
+            if listing is not None:
+                listing.status = "active"
+                listing.delist_reason = None
+                listing.updated_at = now
+                session.flush()
+                _sync_mutual_edges_for_domain(session, norm_domain)
+            if tomb is not None:
+                session.delete(tomb)
             session.commit()
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()

@@ -11,12 +11,14 @@ import time
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from campfire_nexus.config import NexusSettings
 from campfire_nexus.constellation import (
+    MAX_CONSTELLATION_VOUCHER_TTL_SECONDS,
     MAX_MESH_ROSTER_TTL_SECONDS,
     hash_sync_nonce,
     sign_constellation_mesh_roster,
@@ -52,7 +54,7 @@ logger = logging.getLogger("campfire_nexus.mesh")
 _DEV_FALLBACK_KEY = "campfire-nexus-dev-ephemeral-identity-key-not-for-prod"
 _MESH_SYNC_NONCE_TTL = 660
 _HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
-_MAX_LOCATOR_SYNC_TTL = 7 * 86400
+_MAX_LOCATOR_SYNC_TTL = MAX_CONSTELLATION_VOUCHER_TTL_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,16 +275,24 @@ def merge_sync_records(
     locators: list[dict[str, Any]],
     now: int,
     require_https: bool = False,
+    local_nexus_id: str | None = None,
+    skew_seconds: int = 300,
 ) -> tuple[int, int]:
     """Merge tombstones and active non-banned locators received from a peered supernode."""
     accepted_tombs = 0
+    max_delisted_at = now + max(0, int(skew_seconds))
     for item in tombstones:
         if not isinstance(item, dict):
             continue
         domain = str(item.get("domain", "")).strip().lower()
         reason = str(item.get("reason", "delisted_by_peer")).strip()[:512] or "delisted_by_peer"
         delisted_at = item.get("delisted_at")
-        if not domain or not isinstance(delisted_at, int) or isinstance(delisted_at, bool):
+        if (
+            not domain
+            or not isinstance(delisted_at, int)
+            or isinstance(delisted_at, bool)
+            or delisted_at > max_delisted_at
+        ):
             continue
         existing = session.get(ConstellationBanTombstone, domain)
         if existing is None:
@@ -323,10 +333,15 @@ def merge_sync_records(
             if require_https
             else (api_url.startswith("https://") or api_url.startswith("http://"))
         )
+        api_host = (urlsplit(api_url).hostname or "").strip().lower().rstrip(".")
+        host_ok = bool(api_host) and (
+            api_host == domain or api_host.endswith(f".{domain}")
+        )
         if (
             not domain
             or not api_url
             or not scheme_ok
+            or not host_ok
             or not _HEX96_RE.fullmatch(fp)
             or not isinstance(exp, int)
             or isinstance(exp, bool)
@@ -352,6 +367,18 @@ def merge_sync_records(
                 )
             )
             accepted_locs += 1
+        elif (
+            local_nexus_id
+            and existing_loc.source_nexus_id == local_nexus_id
+            and existing_loc.expires_at > now
+            and sender_nexus_id != local_nexus_id
+            and (
+                existing_loc.server_sig_fingerprint_sha384 != fp
+                or existing_loc.api_base_url != api_url
+            )
+        ):
+            # Never allow peer-gossiped locator to hijack an active directly-checked-in server.
+            continue
         elif exp > existing_loc.expires_at:
             existing_loc.api_base_url = api_url
             existing_loc.server_sig_fingerprint_sha384 = fp
@@ -455,6 +482,9 @@ async def sync_constellation_mesh_once(
                     tombstones=verified["delisted_tombstones"],
                     locators=verified["locators"],
                     now=ts,
+                    require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
+                    local_nexus_id=identity.nexus_id,
+                    skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
                 )
                 session.commit()
             ok_count += 1
