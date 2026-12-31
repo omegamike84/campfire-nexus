@@ -1368,15 +1368,18 @@ def create_app(
         sf = _session_factory(request)
         identity: LoadedNexusIdentity = request.app.state.nexus_identity
 
-        with sf() as session:
-            peer = session.get(ConstellationPeerState, sender_id)
-            if peer is None:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="unknown_mesh_peer",
-                )
-            peer_pub = bytes(peer.nexus_sig_pub) if peer.nexus_sig_pub else None
-            peer_url = peer.url.rstrip("/")
+        def _load_peer() -> tuple[bytes | None, str]:
+            with sf() as session:
+                peer = session.get(ConstellationPeerState, sender_id)
+                if peer is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="unknown_mesh_peer",
+                    )
+                pub = bytes(peer.nexus_sig_pub) if peer.nexus_sig_pub else None
+                return pub, peer.url.rstrip("/")
+
+        peer_pub, peer_url = await asyncio.to_thread(_load_peer)
 
         if peer_pub is None:
             try:

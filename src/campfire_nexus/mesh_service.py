@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
@@ -525,19 +526,32 @@ async def sync_constellation_mesh_once(
     mesh_cache: MeshStatusCache = app_state.mesh_status_cache
     ts = int(time.time()) if now is None else int(now)
 
-    with sf() as session:
-        peers = list(session.scalars(select(ConstellationPeerState)).all())
-        tombstones, locators = export_sync_records(session, now=ts)
+    def _load_sync_state() -> tuple[
+        list[tuple[str, str, bytes | None]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
+        with sf() as session:
+            peer_rows = list(session.scalars(select(ConstellationPeerState)).all())
+            exported_tombs, exported_locs = export_sync_records(session, now=ts)
+            peer_tuples = [
+                (
+                    str(p.nexus_id),
+                    str(p.url).rstrip("/"),
+                    bytes(p.nexus_sig_pub) if p.nexus_sig_pub else None,
+                )
+                for p in peer_rows
+            ]
+            return peer_tuples, exported_tombs, exported_locs
+
+    peer_items, tombstones, locators = await asyncio.to_thread(_load_sync_state)
 
     ok_count = 0
     fail_count = 0
-    for peer in peers:
-        peer_id = peer.nexus_id
-        peer_url = peer.url.rstrip("/")
+    for peer_id, peer_url, peer_pub in peer_items:
         t0 = time.monotonic()
         try:
             # Bootstrap/verify peer pubkey if not yet cached.
-            peer_pub = bytes(peer.nexus_sig_pub) if peer.nexus_sig_pub else None
             if peer_pub is None:
                 info_resp = await client.get(
                     f"{peer_url}/api/v1/nexus/info",
@@ -559,7 +573,8 @@ async def sync_constellation_mesh_once(
                 peer_pub = fetched_pub
 
             nonce = secrets.token_hex(16)
-            envelope = sign_mesh_sync_payload(
+            envelope = await asyncio.to_thread(
+                sign_mesh_sync_payload,
                 sender_priv=identity.sig_private_key,
                 sender_nexus_id=identity.nexus_id,
                 sender_nexus_url=identity.nexus_url,
@@ -579,7 +594,8 @@ async def sync_constellation_mesh_once(
             if sync_resp.status_code != 200:
                 raise NexusTransportError(f"sync HTTP {sync_resp.status_code}")
             reply = json.loads(sync_resp.content.decode("utf-8"))
-            verified = verify_mesh_sync_payload(
+            verified = await asyncio.to_thread(
+                verify_mesh_sync_payload,
                 reply.get("payload", {}),
                 str(reply.get("signature", "")),
                 peer_pub,
@@ -587,41 +603,58 @@ async def sync_constellation_mesh_once(
                 max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
             )
             latency_ms = max(0, int((time.monotonic() - t0) * 1000))
-            with sf() as session:
-                db_peer = session.get(ConstellationPeerState, peer_id)
-                if db_peer is not None:
-                    db_peer.nexus_sig_pub = peer_pub
-                    db_peer.status = "online"
-                    db_peer.last_sync_at = ts
-                    db_peer.last_heartbeat_at = ts
-                    db_peer.latency_ms = latency_ms
-                    db_peer.consecutive_failures = 0
-                    db_peer.last_error = None
-                merge_sync_records(
-                    session,
-                    sender_nexus_id=peer_id,
-                    tombstones=verified["delisted_tombstones"],
-                    locators=verified["locators"],
-                    now=ts,
-                    require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
-                    local_nexus_id=identity.nexus_id,
-                    skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                    trust_peer_bans=bool(getattr(cfg, "NEXUS_TRUST_PEER_BANS", True)),
-                )
-                session.commit()
+
+            def _commit_sync_ok(
+                _peer_id: str = peer_id,
+                _peer_pub: bytes = peer_pub,
+                _latency_ms: int = latency_ms,
+                _verified: dict[str, Any] = verified,
+            ) -> None:
+                with sf() as session:
+                    db_peer = session.get(ConstellationPeerState, _peer_id)
+                    if db_peer is not None:
+                        db_peer.nexus_sig_pub = _peer_pub
+                        db_peer.status = "online"
+                        db_peer.last_sync_at = ts
+                        db_peer.last_heartbeat_at = ts
+                        db_peer.latency_ms = _latency_ms
+                        db_peer.consecutive_failures = 0
+                        db_peer.last_error = None
+                    merge_sync_records(
+                        session,
+                        sender_nexus_id=_peer_id,
+                        tombstones=_verified["delisted_tombstones"],
+                        locators=_verified["locators"],
+                        now=ts,
+                        require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
+                        local_nexus_id=identity.nexus_id,
+                        skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                        trust_peer_bans=bool(getattr(cfg, "NEXUS_TRUST_PEER_BANS", True)),
+                    )
+                    session.commit()
+
+            await asyncio.to_thread(_commit_sync_ok)
             ok_count += 1
         except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
             logger.warning("Mesh sync failed for peer %s: %s", peer_id[:12], exc)
-            with sf() as session:
-                db_peer = session.get(ConstellationPeerState, peer_id)
-                if db_peer is not None:
-                    db_peer.consecutive_failures = int(db_peer.consecutive_failures or 0) + 1
-                    db_peer.status = (
-                        "unreachable" if db_peer.consecutive_failures >= 3 else "degraded"
-                    )
-                    db_peer.last_heartbeat_at = ts
-                    db_peer.last_error = str(exc)[:250]
-                session.commit()
+            err_msg = str(exc)[:250]
+
+            def _commit_sync_fail(
+                _peer_id: str = peer_id,
+                _err_msg: str = err_msg,
+            ) -> None:
+                with sf() as session:
+                    db_peer = session.get(ConstellationPeerState, _peer_id)
+                    if db_peer is not None:
+                        db_peer.consecutive_failures = int(db_peer.consecutive_failures or 0) + 1
+                        db_peer.status = (
+                            "unreachable" if db_peer.consecutive_failures >= 3 else "degraded"
+                        )
+                        db_peer.last_heartbeat_at = ts
+                        db_peer.last_error = _err_msg
+                    session.commit()
+
+            await asyncio.to_thread(_commit_sync_fail)
             fail_count += 1
 
     mesh_cache.invalidate()
