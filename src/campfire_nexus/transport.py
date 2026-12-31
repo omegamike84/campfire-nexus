@@ -30,6 +30,7 @@ class NexusHttpResponse:
     status_code: int
     headers: dict[str, str]
     content: bytes
+    resolved_ips: tuple[str, ...] = ()
 
 
 class NexusHttpClientProtocol(Protocol):
@@ -228,6 +229,7 @@ class HttpNexusCallbackClient:
                     status_code=resp.status_code,
                     headers={k.lower(): v for k, v in resp.headers.items()},
                     content=body,
+                    resolved_ips=resolved_ips,
                 )
         except TimeoutError as exc:
             raise NexusTransportError("Callback HTTP request timed out") from exc
@@ -280,6 +282,7 @@ class HttpNexusCallbackClient:
                     status_code=resp.status_code,
                     headers={k.lower(): v for k, v in resp.headers.items()},
                     content=body,
+                    resolved_ips=resolved_ips,
                 )
         except TimeoutError as exc:
             raise NexusTransportError("Mesh sync HTTP request timed out") from exc

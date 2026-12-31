@@ -150,6 +150,8 @@ class NexusSettings(BaseSettings):
     NEXUS_PEERS: str = ""
     NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS: int = Field(default=21600, ge=300, le=43200)
     NEXUS_MESH_SYNC_INTERVAL_SECONDS: float = Field(default=60.0, ge=2.0, le=3600.0)
+    NEXUS_CHECKIN_POLICY: Literal["open", "invite_token", "manual_approval", "allowlist"] = "open"
+    NEXUS_MAX_DOMAINS_PER_IP_PREFIX: int = Field(default=5, ge=0, le=10_000)
     telemetry_daily_quota_per_ip: int = Field(
         default=24,
         ge=0,

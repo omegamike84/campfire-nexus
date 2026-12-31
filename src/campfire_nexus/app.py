@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
@@ -55,7 +57,10 @@ from campfire_nexus.models import (
     AbuseReport,
     AdminContactInternal,
     Base,
+    ConstellationApprovedDomain,
     ConstellationBanTombstone,
+    ConstellationDomainMetadata,
+    ConstellationInvite,
     ConstellationLocator,
     ConstellationPeerState,
     DirectoryListing,
@@ -86,8 +91,17 @@ from campfire_nexus.rate_limit import (
 from campfire_nexus.schemas import (
     AbuseReportRequest,
     AbuseReportResponse,
+    AdminApprovedDomainItem,
+    AdminApprovedDomainRequest,
+    AdminApprovedDomainsResponse,
     AdminContactResponse,
     AdminDelistRequest,
+    AdminInviteCreateRequest,
+    AdminInviteCreateResponse,
+    AdminInviteItem,
+    AdminInvitesResponse,
+    AdminListingItem,
+    AdminListingsResponse,
     AdminListingStatusResponse,
     AdminReportItem,
     AdminReportsResponse,
@@ -108,6 +122,7 @@ from campfire_nexus.schemas import (
     UnlistProofRequest,
     UnlistResponse,
 )
+from campfire_nexus.ssrf import ip_to_subnet_prefix
 from campfire_nexus.transport import (
     HttpNexusCallbackClient,
     NexusHttpClientProtocol,
@@ -255,6 +270,7 @@ class _OwnershipEntry:
     api_base_url: str
     server_sig_public_key: bytes
     verified_at: int
+    callback_ip_prefix: str | None = None
 
 
 class OwnershipVerificationCache:
@@ -266,6 +282,30 @@ class OwnershipVerificationCache:
         self._max_keys = max_keys
         self._entries: OrderedDict[str, _OwnershipEntry] = OrderedDict()
 
+    def get_fresh(
+        self,
+        domain: str,
+        api_base_url: str,
+        server_sig_public_key: bytes,
+        now: int,
+    ) -> _OwnershipEntry | None:
+        if self._ttl_seconds <= 0:
+            return None
+        with self._lock:
+            entry = self._entries.get(domain)
+            if entry is None:
+                return None
+            if entry.api_base_url != api_base_url:
+                return None
+            if not hmac.compare_digest(entry.server_sig_public_key, server_sig_public_key):
+                return None
+            age = now - entry.verified_at
+            if 0 <= age < self._ttl_seconds:
+                self._entries.move_to_end(domain)
+                return entry
+            self._entries.pop(domain, None)
+            return None
+
     def is_fresh(
         self,
         domain: str,
@@ -273,22 +313,7 @@ class OwnershipVerificationCache:
         server_sig_public_key: bytes,
         now: int,
     ) -> bool:
-        if self._ttl_seconds <= 0:
-            return False
-        with self._lock:
-            entry = self._entries.get(domain)
-            if entry is None:
-                return False
-            if entry.api_base_url != api_base_url:
-                return False
-            if not hmac.compare_digest(entry.server_sig_public_key, server_sig_public_key):
-                return False
-            age = now - entry.verified_at
-            if 0 <= age < self._ttl_seconds:
-                self._entries.move_to_end(domain)
-                return True
-            self._entries.pop(domain, None)
-            return False
+        return self.get_fresh(domain, api_base_url, server_sig_public_key, now) is not None
 
     def set(
         self,
@@ -296,6 +321,8 @@ class OwnershipVerificationCache:
         api_base_url: str,
         server_sig_public_key: bytes,
         now: int,
+        *,
+        callback_ip_prefix: str | None = None,
     ) -> None:
         if self._ttl_seconds <= 0:
             return
@@ -308,6 +335,7 @@ class OwnershipVerificationCache:
                 api_base_url=api_base_url,
                 server_sig_public_key=bytes(server_sig_public_key),
                 verified_at=now,
+                callback_ip_prefix=callback_ip_prefix,
             )
 
     def invalidate(self, domain: str) -> None:
@@ -1151,7 +1179,16 @@ def create_app(
                 DirectoryListing.expires_at > now,
             )
         )
-        if listing_id is None:
+        if listing_id is not None:
+            return
+        locator_dom = session.scalar(
+            select(ConstellationLocator.domain).where(
+                ConstellationLocator.domain == norm_domain,
+                ConstellationLocator.allow_constellation_dms.is_(True),
+                ConstellationLocator.expires_at > now,
+            )
+        )
+        if locator_dom is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="listing_not_found",
@@ -1190,8 +1227,12 @@ def create_app(
         domain: str,
         api_base_url: str,
         expected_sig_pub: bytes,
-    ) -> None:
-        """SSRF-hardened domain ownership callback to ``/api/v1/info``."""
+    ) -> str | None:
+        """SSRF-hardened domain ownership callback to ``/api/v1/info``.
+
+        Returns the canonical ``/24`` (IPv4) or ``/48`` (IPv6) callback subnet prefix
+        when available for Sybil-quota enforcement.
+        """
         info_url = f"{api_base_url}/api/v1/info"
         try:
             resp = await callback_client.get(
@@ -1273,6 +1314,12 @@ def create_app(
                 detail="origin_sig_public_key_mismatch",
             )
 
+        resolved_ips = getattr(resp, "resolved_ips", ()) or ()
+        if resolved_ips:
+            return ip_to_subnet_prefix(str(resolved_ips[0]))
+        parsed_host = urlsplit(api_base_url).hostname or ""
+        return ip_to_subnet_prefix(parsed_host)
+
     # ------------------------------------------------------------------
     # Public Health & Web Directory UI
     # ------------------------------------------------------------------
@@ -1324,6 +1371,7 @@ def create_app(
             nexus_sig_public_key=base64.b64encode(identity.sig_public_key).decode("ascii"),
             pqc_suite_version=PQC_SUITE_VERSION,
             max_voucher_ttl_seconds=cfg.NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS,
+            checkin_policy=cfg.NEXUS_CHECKIN_POLICY,
             mesh_roster=roster,
         )
 
@@ -1664,18 +1712,74 @@ def create_app(
                             detail="community_id_already_registered",
                         )
 
+                # Fail-fast admission check before outbound ownership callback.
+                approved_pre = session.get(ConstellationApprovedDomain, verified.domain)
+                if approved_pre is None:
+                    if cfg.NEXUS_CHECKIN_POLICY == "allowlist":
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="domain_not_allowlisted",
+                        )
+                    if cfg.NEXUS_CHECKIN_POLICY == "invite_token":
+                        raw_inv_pre = (body.invite_token or "").strip()
+                        if not raw_inv_pre:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_required",
+                            )
+                        tok_hash_pre = (
+                            hashlib.sha384(raw_inv_pre.encode("utf-8")).hexdigest().lower()
+                        )
+                        inv_pre = session.scalar(
+                            select(ConstellationInvite).where(
+                                ConstellationInvite.token_hash == tok_hash_pre
+                            )
+                        )
+                        if inv_pre is None:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invalid_invite_token",
+                            )
+                        if inv_pre.revoked_at is not None:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_revoked",
+                            )
+                        if inv_pre.expires_at is not None and inv_pre.expires_at <= now:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_expired",
+                            )
+                        if inv_pre.uses_count >= inv_pre.max_uses:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_exhausted",
+                            )
+                        if (
+                            inv_pre.domain_lock
+                            and inv_pre.domain_lock.strip().lower() != verified.domain
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_domain_mismatch",
+                            )
+
         await asyncio.to_thread(_check_preconditions)
 
         # Skip callback if domain ownership was verified within the last 12h with
         # identical (domain, api_base_url, server_sig_public_key).
-        callback_verified = ownership_cache.is_fresh(
+        cached_ownership = ownership_cache.get_fresh(
             verified.domain,
             verified.api_base_url,
             verified.server_sig_public_key,
             now,
         )
+        callback_verified = cached_ownership is not None
+        callback_prefix: str | None = (
+            cached_ownership.callback_ip_prefix if cached_ownership is not None else None
+        )
         if not callback_verified:
-            await _verify_origin_ownership(
+            callback_prefix = await _verify_origin_ownership(
                 domain=verified.domain,
                 api_base_url=verified.api_base_url,
                 expected_sig_pub=verified.server_sig_public_key,
@@ -1727,7 +1831,7 @@ def create_app(
                 body.locator_attestation, sort_keys=True, separators=(",", ":")
             )
 
-        def _upsert_listing() -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
+        def _upsert_listing() -> tuple[str, bool, dict[str, Any] | None, dict[str, Any] | None]:
             identity: LoadedNexusIdentity = request.app.state.nexus_identity
             with sf() as session:
                 if is_domain_banned(session, verified.domain):
@@ -1735,11 +1839,163 @@ def create_app(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="domain_delisted",
                     )
+
+                # Phase 29 (CF-5): Curated admission gate.
+                approved = session.get(ConstellationApprovedDomain, verified.domain)
+                is_curated = False
+                pending_review = False
+                raw_invite = (body.invite_token or "").strip()
+                if approved is not None:
+                    if approved.server_sig_fingerprint_sha384:
+                        if not hmac.compare_digest(
+                            approved.server_sig_fingerprint_sha384.lower(),
+                            verified.server_sig_fingerprint_sha384.lower(),
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="approved_domain_key_mismatch",
+                            )
+                    else:
+                        approved.server_sig_fingerprint_sha384 = (
+                            verified.server_sig_fingerprint_sha384.lower()
+                        )
+                        approved.updated_at = now
+                    is_curated = True
+                else:
+                    policy = cfg.NEXUS_CHECKIN_POLICY
+                    if policy == "allowlist":
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="domain_not_allowlisted",
+                        )
+                    if policy == "invite_token" or (policy == "open" and raw_invite):
+                        if policy == "invite_token" and not raw_invite:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_required",
+                            )
+                        tok_hash = hashlib.sha384(raw_invite.encode("utf-8")).hexdigest().lower()
+                        invite = session.scalar(
+                            select(ConstellationInvite)
+                            .where(ConstellationInvite.token_hash == tok_hash)
+                            .with_for_update()
+                        )
+                        if invite is None:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invalid_invite_token",
+                            )
+                        if invite.revoked_at is not None:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_revoked",
+                            )
+                        if invite.expires_at is not None and invite.expires_at <= now:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_expired",
+                            )
+                        if invite.uses_count >= invite.max_uses:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_exhausted",
+                            )
+                        if (
+                            invite.domain_lock
+                            and invite.domain_lock.strip().lower() != verified.domain
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="invite_token_domain_mismatch",
+                            )
+                        invite.uses_count = int(invite.uses_count) + 1
+                        approved = ConstellationApprovedDomain(
+                            domain=verified.domain,
+                            server_sig_fingerprint_sha384=(
+                                verified.server_sig_fingerprint_sha384.lower()
+                            ),
+                            admission_method="invite_token",
+                            bypass_subnet_quota=True,
+                            note=invite.note,
+                            approved_at=now,
+                            updated_at=now,
+                        )
+                        session.add(approved)
+                        is_curated = True
+                    elif policy == "manual_approval":
+                        pending_review = True
+
+                # Phase 29 (CF-5): /24 IPv4 / /48 IPv6 subnet Sybil quota for non-exempt domains.
+                effective_prefix = callback_prefix
+                meta = session.get(ConstellationDomainMetadata, verified.domain)
+                if effective_prefix is None and meta is not None:
+                    effective_prefix = meta.callback_ip_prefix
+                quota = int(getattr(cfg, "NEXUS_MAX_DOMAINS_PER_IP_PREFIX", 0) or 0)
+                bypass_quota = bool(approved is not None and approved.bypass_subnet_quota)
+                if not pending_review and quota > 0 and effective_prefix and not bypass_quota:
+                    active_in_prefix = int(
+                        session.scalar(
+                            select(func.count(ConstellationDomainMetadata.domain)).where(
+                                ConstellationDomainMetadata.callback_ip_prefix == effective_prefix,
+                                ConstellationDomainMetadata.domain != verified.domain,
+                                ConstellationDomainMetadata.status == "active",
+                                ConstellationDomainMetadata.expires_at > now,
+                            )
+                        )
+                        or 0
+                    )
+                    if active_in_prefix >= quota:
+                        raise HTTPException(
+                            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                            detail="subnet_domain_quota_exceeded",
+                        )
+
+                existing_listing_any = session.scalar(
+                    select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
+                )
+                first_seen_at = (
+                    int(meta.first_seen_at)
+                    if meta is not None
+                    else (
+                        int(existing_listing_any.created_at)
+                        if existing_listing_any is not None
+                        else now
+                    )
+                )
+                v_exp = now + cfg.NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS
+                meta_expires = max(int(verified.expires_at), int(v_exp))
+                meta_status = "pending_review" if pending_review else "active"
+                if meta is None:
+                    meta = ConstellationDomainMetadata(
+                        domain=verified.domain,
+                        first_seen_at=first_seen_at,
+                        callback_ip_prefix=effective_prefix,
+                        status=meta_status,
+                        api_base_url=verified.api_base_url,
+                        community_id=verified.community_id,
+                        server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384.lower(),
+                        list_publicly=bool(body.list_publicly),
+                        allow_constellation_dms=bool(body.allow_constellation_dms),
+                        last_checkin_at=now,
+                        expires_at=meta_expires,
+                    )
+                    session.add(meta)
+                else:
+                    meta.callback_ip_prefix = effective_prefix
+                    meta.status = meta_status
+                    meta.api_base_url = verified.api_base_url
+                    meta.community_id = verified.community_id
+                    meta.server_sig_fingerprint_sha384 = (
+                        verified.server_sig_fingerprint_sha384.lower()
+                    )
+                    meta.list_publicly = bool(body.list_publicly)
+                    meta.allow_constellation_dms = bool(body.allow_constellation_dms)
+                    meta.last_checkin_at = now
+                    meta.expires_at = meta_expires
+
                 stored = False
                 if body.list_publicly:
-                    listing = session.scalar(
-                        select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
-                    )
+                    listing = existing_listing_any
                     if listing is not None:
                         if listing.status == "delisted":
                             raise HTTPException(
@@ -1790,6 +2046,7 @@ def create_app(
                         tags=verified.tags,
                         listed_rooms=verified.listed_rooms,
                     )
+                    listing_status = "pending_review" if pending_review else "active"
                     if listing is None:
                         listing = DirectoryListing(
                             domain=verified.domain,
@@ -1809,7 +2066,7 @@ def create_app(
                             total_occupants=total_occupants,
                             open_seats=open_seats,
                             search_text=search_text,
-                            status="active",
+                            status=listing_status,
                             delist_reason=None,
                             issued_at=verified.issued_at,
                             expires_at=verified.expires_at,
@@ -1848,6 +2105,7 @@ def create_app(
                         listing.total_occupants = total_occupants
                         listing.open_seats = open_seats
                         listing.search_text = search_text
+                        listing.status = listing_status
                         listing.issued_at = verified.issued_at
                         listing.expires_at = verified.expires_at
                         listing.verified_at = now
@@ -1855,7 +2113,8 @@ def create_app(
                         listing.updated_at = now
                         session.flush()
 
-                    _sync_mutual_edges_for_domain(session, verified.domain)
+                    if not pending_review:
+                        _sync_mutual_edges_for_domain(session, verified.domain)
 
                     if clear_contact:
                         session.execute(
@@ -1886,9 +2145,7 @@ def create_app(
                         stored = True
                 else:
                     # Opted out of public listing: drop active DirectoryListing immediately.
-                    existing_pub = session.scalar(
-                        select(DirectoryListing).where(DirectoryListing.domain == verified.domain)
-                    )
+                    existing_pub = existing_listing_any
                     if existing_pub is not None:
                         if existing_pub.status == "delisted":
                             raise HTTPException(
@@ -1900,8 +2157,16 @@ def create_app(
 
                 voucher_env: dict[str, Any] | None = None
                 roster_env: dict[str, Any] | None = None
+                if pending_review:
+                    session.execute(
+                        delete(ConstellationLocator).where(
+                            ConstellationLocator.domain == verified.domain
+                        )
+                    )
+                    session.commit()
+                    return "pending_review", stored, None, None
+
                 if body.allow_constellation_dms:
-                    v_exp = now + cfg.NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS
                     loc = session.get(ConstellationLocator, verified.domain)
                     if loc is None:
                         session.add(
@@ -1940,6 +2205,8 @@ def create_app(
                         server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
                         issued_at=now,
                         expires_at=v_exp,
+                        domain_first_seen_at=first_seen_at,
+                        admission_tier="curated" if is_curated else "automated",
                     )
                     roster_env = get_or_build_signed_mesh_roster(
                         session, identity, signed_roster_cache, now=now
@@ -1953,19 +2220,27 @@ def create_app(
                     )
 
                 session.commit()
-                return stored, voucher_env, roster_env
+                return (
+                    "listed" if body.list_publicly else "vouched",
+                    stored,
+                    voucher_env,
+                    roster_env,
+                )
 
-        contact_stored, voucher_env, roster_env = await asyncio.to_thread(_upsert_listing)
+        resp_status, contact_stored, voucher_env, roster_env = await asyncio.to_thread(
+            _upsert_listing
+        )
         if not callback_verified:
             ownership_cache.set(
                 verified.domain,
                 verified.api_base_url,
                 verified.server_sig_public_key,
                 now,
+                callback_ip_prefix=callback_prefix,
             )
         snapshot_cache.invalidate_all()
         return CheckinResponse(
-            status="listed" if body.list_publicly else "vouched",
+            status=resp_status,  # type: ignore[arg-type]
             domain=verified.domain,
             expires_at=format_utc_iso(verified.expires_at),
             verified_at=now,
@@ -3132,6 +3407,14 @@ def create_app(
             session.execute(
                 delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
             )
+            meta_row = session.get(ConstellationDomainMetadata, norm_domain)
+            if meta_row is not None:
+                meta_row.status = "delisted"
+            session.execute(
+                delete(ConstellationApprovedDomain).where(
+                    ConstellationApprovedDomain.domain == norm_domain
+                )
+            )
             session.commit()
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()
@@ -3261,6 +3544,336 @@ def create_app(
                 admin_contact=contact,
                 updated_at=contact_row.updated_at,
             )
+
+    # ------------------------------------------------------------------
+    # Phase 29 (CF-5): Curated Admission Invites, Approvals & Listings
+    # ------------------------------------------------------------------
+
+    @app.post(
+        "/api/v1/nexus/admin/invites",
+        response_model=AdminInviteCreateResponse,
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_create_invite(
+        body: AdminInviteCreateRequest,
+        request: Request,
+    ) -> AdminInviteCreateResponse:
+        now = int(clock())
+        norm_lock: str | None = None
+        if body.domain_lock and body.domain_lock.strip():
+            try:
+                norm_lock = normalize_card_domain(body.domain_lock)
+            except CardVerificationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="invalid_domain_lock",
+                ) from exc
+        raw_token = f"cfnx_{secrets.token_urlsafe(24)}"
+        tok_hash = hashlib.sha384(raw_token.encode("utf-8")).hexdigest().lower()
+        expires_at = (
+            now + int(body.expires_in_hours) * 3600
+            if body.expires_in_hours is not None
+            else None
+        )
+        invite = ConstellationInvite(
+            id=uuid.uuid4(),
+            token_hash=tok_hash,
+            domain_lock=norm_lock,
+            max_uses=int(body.max_uses),
+            uses_count=0,
+            note=body.note.strip(),
+            expires_at=expires_at,
+            revoked_at=None,
+            created_at=now,
+        )
+        sf = _session_factory(request)
+        with sf() as session:
+            session.add(invite)
+            session.commit()
+        return AdminInviteCreateResponse(
+            id=str(invite.id),
+            token=raw_token,
+            domain_lock=invite.domain_lock,
+            max_uses=invite.max_uses,
+            uses_count=invite.uses_count,
+            note=invite.note,
+            expires_at=invite.expires_at,
+            created_at=invite.created_at,
+        )
+
+    @app.get(
+        "/api/v1/nexus/admin/invites",
+        response_model=AdminInvitesResponse,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_list_invites(request: Request) -> AdminInvitesResponse:
+        sf = _session_factory(request)
+        with sf() as session:
+            rows = list(
+                session.scalars(
+                    select(ConstellationInvite).order_by(ConstellationInvite.created_at.desc())
+                )
+            )
+        items = [
+            AdminInviteItem(
+                id=str(r.id),
+                domain_lock=r.domain_lock,
+                max_uses=r.max_uses,
+                uses_count=r.uses_count,
+                note=r.note,
+                expires_at=r.expires_at,
+                revoked_at=r.revoked_at,
+                created_at=r.created_at,
+            )
+            for r in rows
+        ]
+        return AdminInvitesResponse(invites=items, total=len(items))
+
+    @app.delete(
+        "/api/v1/nexus/admin/invites/{invite_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_revoke_invite(invite_id: str, request: Request) -> Response:
+        try:
+            inv_uuid = uuid.UUID(invite_id.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_invite_id",
+            ) from exc
+        now = int(clock())
+        sf = _session_factory(request)
+        with sf() as session:
+            row = session.get(ConstellationInvite, inv_uuid)
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="invite_not_found",
+                )
+            row.revoked_at = now
+            session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.get(
+        "/api/v1/nexus/admin/approved-domains",
+        response_model=AdminApprovedDomainsResponse,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_list_approved_domains(request: Request) -> AdminApprovedDomainsResponse:
+        sf = _session_factory(request)
+        with sf() as session:
+            rows = list(
+                session.scalars(
+                    select(ConstellationApprovedDomain).order_by(
+                        ConstellationApprovedDomain.domain.asc()
+                    )
+                )
+            )
+        items = [
+            AdminApprovedDomainItem(
+                domain=r.domain,
+                server_sig_fingerprint_sha384=r.server_sig_fingerprint_sha384,
+                admission_method=r.admission_method,
+                bypass_subnet_quota=bool(r.bypass_subnet_quota),
+                note=r.note,
+                approved_at=r.approved_at,
+                updated_at=r.updated_at,
+            )
+            for r in rows
+        ]
+        return AdminApprovedDomainsResponse(domains=items, total=len(items))
+
+    @app.put(
+        "/api/v1/nexus/admin/approved-domains/{domain}",
+        response_model=AdminApprovedDomainItem,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_upsert_approved_domain(
+        domain: str,
+        body: AdminApprovedDomainRequest,
+        request: Request,
+    ) -> AdminApprovedDomainItem:
+        now = int(clock())
+        try:
+            norm_domain = normalize_card_domain(domain)
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_domain",
+            ) from exc
+        norm_fp = (
+            body.server_sig_fingerprint_sha384.strip().lower()
+            if body.server_sig_fingerprint_sha384
+            else None
+        )
+        sf = _session_factory(request)
+        with sf() as session:
+            row = session.get(ConstellationApprovedDomain, norm_domain)
+            if row is None:
+                row = ConstellationApprovedDomain(
+                    domain=norm_domain,
+                    server_sig_fingerprint_sha384=norm_fp,
+                    admission_method="allowlist",
+                    bypass_subnet_quota=bool(body.bypass_subnet_quota),
+                    note=body.note.strip(),
+                    approved_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+            else:
+                if norm_fp is not None:
+                    row.server_sig_fingerprint_sha384 = norm_fp
+                row.bypass_subnet_quota = bool(body.bypass_subnet_quota)
+                row.note = body.note.strip()
+                row.updated_at = now
+            session.commit()
+            return AdminApprovedDomainItem(
+                domain=row.domain,
+                server_sig_fingerprint_sha384=row.server_sig_fingerprint_sha384,
+                admission_method=row.admission_method,
+                bypass_subnet_quota=bool(row.bypass_subnet_quota),
+                note=row.note,
+                approved_at=row.approved_at,
+                updated_at=row.updated_at,
+            )
+
+    @app.delete(
+        "/api/v1/nexus/admin/approved-domains/{domain}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_delete_approved_domain(domain: str, request: Request) -> Response:
+        try:
+            norm_domain = normalize_card_domain(domain)
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_domain",
+            ) from exc
+        sf = _session_factory(request)
+        with sf() as session:
+            row = session.get(ConstellationApprovedDomain, norm_domain)
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="approved_domain_not_found",
+                )
+            session.delete(row)
+            session.commit()
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    @app.get(
+        "/api/v1/nexus/admin/listings",
+        response_model=AdminListingsResponse,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_list_listings(
+        request: Request,
+        status_filter: str | None = Query(default=None, alias="status", max_length=24),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> AdminListingsResponse:
+        sf = _session_factory(request)
+        with sf() as session:
+            stmt = select(ConstellationDomainMetadata).order_by(
+                ConstellationDomainMetadata.last_checkin_at.desc()
+            )
+            if status_filter:
+                stmt = stmt.where(
+                    ConstellationDomainMetadata.status == status_filter.strip().lower()
+                )
+            rows = list(session.scalars(stmt.limit(limit)))
+        items = [
+            AdminListingItem(
+                domain=r.domain,
+                api_base_url=r.api_base_url,
+                status=r.status,
+                list_publicly=bool(r.list_publicly),
+                allow_constellation_dms=bool(r.allow_constellation_dms),
+                callback_ip_prefix=r.callback_ip_prefix,
+                first_seen_at=r.first_seen_at,
+                last_checkin_at=r.last_checkin_at,
+                expires_at=r.expires_at,
+            )
+            for r in rows
+        ]
+        return AdminListingsResponse(listings=items, total=len(items))
+
+    @app.post(
+        "/api/v1/nexus/admin/listings/{domain}/approve",
+        response_model=AdminListingStatusResponse,
+        dependencies=[Depends(_require_admin)],
+        tags=["admin"],
+    )
+    def admin_approve_listing(
+        domain: str,
+        request: Request,
+    ) -> AdminListingStatusResponse:
+        now = int(clock())
+        try:
+            norm_domain = normalize_card_domain(domain)
+        except CardVerificationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_domain",
+            ) from exc
+        sf = _session_factory(request)
+        with sf() as session:
+            meta = session.get(ConstellationDomainMetadata, norm_domain)
+            listing = session.scalar(
+                select(DirectoryListing).where(DirectoryListing.domain == norm_domain)
+            )
+            if meta is None and listing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="listing_not_found",
+                )
+            fp_bind = (
+                meta.server_sig_fingerprint_sha384
+                if (meta is not None and meta.server_sig_fingerprint_sha384)
+                else (listing.server_sig_fingerprint_sha384 if listing is not None else None)
+            )
+            if meta is not None:
+                meta.status = "active"
+            if listing is not None:
+                listing.status = "active"
+                listing.delist_reason = None
+                listing.updated_at = now
+                session.flush()
+                _sync_mutual_edges_for_domain(session, norm_domain)
+            approved = session.get(ConstellationApprovedDomain, norm_domain)
+            if approved is None:
+                approved = ConstellationApprovedDomain(
+                    domain=norm_domain,
+                    server_sig_fingerprint_sha384=fp_bind.lower() if fp_bind else None,
+                    admission_method="manual_approval",
+                    bypass_subnet_quota=True,
+                    note="approved_via_admin",
+                    approved_at=now,
+                    updated_at=now,
+                )
+                session.add(approved)
+            else:
+                if fp_bind:
+                    approved.server_sig_fingerprint_sha384 = fp_bind.lower()
+                approved.admission_method = "manual_approval"
+                approved.updated_at = now
+            session.commit()
+        snapshot_cache.invalidate_all()
+        return AdminListingStatusResponse(
+            domain=norm_domain,
+            status="active",
+            reason=None,
+            updated_at=now,
+        )
 
     return app
 

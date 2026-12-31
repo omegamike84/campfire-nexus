@@ -22,6 +22,7 @@
         <a href="#constellation">Constellation</a>
         <a href="#telemetry">Telemetry</a>
         <a href="#report">Report Abuse</a>
+        <a href="#admin">Operator Admin</a>
       </nav>
     </div>
   </header>
@@ -131,6 +132,68 @@
         <button type="submit" class="btn btn-secondary">Submit Report</button>
       </form>
       <p id="report-status" class="muted" role="status"></p>
+    </section>
+
+    <section id="admin" class="panel" aria-labelledby="admin-heading">
+      <details id="admin-details">
+        <summary id="admin-heading" class="admin-summary">Operator Admin (Curated Admission &amp; Moderation)</summary>
+        <p class="muted">
+          Bearer token is kept in memory for this tab only and is never saved to browser storage.
+        </p>
+        <form id="admin-auth-form" class="filter-bar" autocomplete="off">
+          <label class="field field-wide">
+            <span>Admin Bearer Token</span>
+            <input id="admin-token" type="password" placeholder="NEXUS_ADMIN_TOKEN">
+          </label>
+          <button type="submit" class="btn btn-primary">Load Admin Queue</button>
+        </form>
+        <p id="admin-status" class="muted" role="status"></p>
+
+        <div id="admin-workspace" hidden>
+          <div class="admin-block">
+            <h3>Pending Approval Queue</h3>
+            <div id="admin-pending-list" class="admin-list"></div>
+          </div>
+
+          <div class="admin-block">
+            <h3>Open Abuse Reports</h3>
+            <div id="admin-reports-list" class="admin-list"></div>
+          </div>
+
+          <div class="admin-block">
+            <h3>Mint Onboarding Invite Token</h3>
+            <form id="admin-invite-form" class="filter-bar" autocomplete="off">
+              <label class="field">
+                <span>Domain Lock (optional)</span>
+                <input id="admin-invite-domain" type="text" maxlength="253" placeholder="example.org">
+              </label>
+              <label class="field field-small">
+                <span>Max Uses</span>
+                <input id="admin-invite-uses" type="number" min="1" max="1000" value="1">
+              </label>
+              <label class="field field-small">
+                <span>TTL (hours)</span>
+                <input id="admin-invite-hours" type="number" min="1" max="8760" value="168">
+              </label>
+              <button type="submit" class="btn btn-secondary">Mint Token</button>
+            </form>
+            <p id="admin-minted-token" class="muted" role="status"></p>
+            <div id="admin-invites-list" class="admin-list"></div>
+          </div>
+
+          <div class="admin-block">
+            <h3>Approved Domains</h3>
+            <form id="admin-approve-form" class="filter-bar" autocomplete="off">
+              <label class="field field-wide">
+                <span>Pre-approve Domain</span>
+                <input id="admin-approve-domain" type="text" maxlength="253" placeholder="trusted.example.org">
+              </label>
+              <button type="submit" class="btn btn-secondary">Approve Domain</button>
+            </form>
+            <div id="admin-approved-list" class="admin-list"></div>
+          </div>
+        </div>
+      </details>
     </section>
   </main>
 

@@ -254,3 +254,65 @@ class MeshSyncReplayNonce(Base):
     sender_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False, index=True)
     expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConstellationInvite(Base):
+    """Phase 29 operator-minted onboarding token (SHA-384 hash-only storage)."""
+
+    __tablename__ = "constellation_invites"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True, index=True)
+    domain_lock: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    max_uses: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    uses_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    note: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConstellationApprovedDomain(Base):
+    """Phase 29 pre-approved or invite-admitted domain binding for automatic renewals."""
+
+    __tablename__ = "constellation_approved_domains"
+
+    domain: Mapped[str] = mapped_column(String(253), primary_key=True)
+    server_sig_fingerprint_sha384: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    admission_method: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="allowlist"
+    )
+    bypass_subnet_quota: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    note: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    approved_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConstellationDomainMetadata(Base):
+    """Phase 29 persistent domain maturity, subnet prefix & admission review metadata."""
+
+    __tablename__ = "constellation_domain_metadata"
+    __table_args__ = (
+        Index(
+            "ix_constellation_domain_meta_prefix_status_exp",
+            "callback_ip_prefix",
+            "status",
+            "expires_at",
+        ),
+    )
+
+    domain: Mapped[str] = mapped_column(String(253), primary_key=True)
+    first_seen_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    callback_ip_prefix: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
+    api_base_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    server_sig_fingerprint_sha384: Mapped[str] = mapped_column(
+        String(96), nullable=False, default=""
+    )
+    list_publicly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    allow_constellation_dms: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_checkin_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
