@@ -96,13 +96,14 @@ def parse_nexus_peers(
         if nexus_id in seen_ids:
             continue
         seen_ids.add(nexus_id)
-        result.append(
-            {
-                "url": url,
-                "nexus_id": nexus_id,
-                "accept_failover": accept_failover,
-            }
-        )
+        peer_entry: dict[str, object] = {
+            "url": url,
+            "nexus_id": nexus_id,
+            "accept_failover": accept_failover,
+        }
+        if "trust_bans" in entry and entry["trust_bans"] is not None:
+            peer_entry["trust_bans"] = bool(entry["trust_bans"])
+        result.append(peer_entry)
     return tuple(result)
 
 

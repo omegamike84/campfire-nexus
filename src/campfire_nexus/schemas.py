@@ -200,7 +200,9 @@ class ConstellationResolveResponse(BaseModel):
     domain: str
     community_id: str | None = None
     api_base_url: str
-    server_sig_fingerprint_sha384: str
+    server_sig_fingerprint_sha384: str | None = None
+    attested: bool = True
+    locator_attestation: dict[str, Any] | None = None
     expires_at: int
     source_nexus_id: str
 

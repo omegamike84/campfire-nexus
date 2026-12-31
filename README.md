@@ -2,9 +2,9 @@
 
 Open-source (`Apache-2.0`) discovery directory, **Campsite Relay**, **Constellation Supernode Mesh**, and zero-PII telemetry service for **Campfire**.
 
-- **Current Milestone:** Phase 20 Complete (PQ-Signed Mesh Locator Attestations and LWW `relisted_at` Propagation)
+- **Current Milestone:** Phase 22 Complete (Attested Locator Resolution, Keyset-Paginated Signed Mesh Sync, Optional Caddy Profile)
 - **Protocol:** `campfire-server/PROTOCOL.md` v0.25
-- **Alembic Head:** `0005_phase20_mesh_r2`
+- **Alembic Head:** `0007_phase22_mesh_v2`
 
 ---
 
@@ -65,8 +65,16 @@ docker compose up -d --build
 
 The container runs `alembic upgrade head` on startup. Set `NEXUS_AUTO_MIGRATE=false` to run migrations manually with `docker compose exec nexus alembic upgrade head`.
 
-4. Put a TLS 1.3 reverse proxy (for example, Caddy 2.10+ with `X25519MLKEM768`) in front of `127.0.0.1:8080`.
-5. Set `NEXUS_TRUSTED_PROXY_CIDRS` to your proxy IP or CIDR (for example, `127.0.0.1/32`).
+4. Put a TLS 1.3 reverse proxy (for example, Caddy 2.10+ with `X25519MLKEM768`) in front of `127.0.0.1:8080`, or enable the bundled optional `caddy` profile (`Caddyfile.example`):
+
+```bash
+export NEXUS_DOMAIN=nexus.example.org
+export NEXUS_TRUSTED_PROXY_CIDRS=172.29.0.10/32
+export FORWARDED_ALLOW_IPS=172.29.0.10
+docker compose --profile caddy up -d --build
+```
+
+5. If using a host reverse proxy instead of the bundled `caddy` profile, set `NEXUS_TRUSTED_PROXY_CIDRS` to your proxy IP or CIDR (for example, `127.0.0.1/32` or the Docker bridge gateway) and matching `FORWARDED_ALLOW_IPS`. Note: `NEXUS_TRUST_PROXY_HEADERS=true` without `NEXUS_TRUSTED_PROXY_CIDRS` ignores `X-Forwarded-For`.
 6. Check service health:
 
 ```bash

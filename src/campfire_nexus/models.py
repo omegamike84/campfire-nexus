@@ -191,6 +191,11 @@ class ConstellationPeerState(Base):
     url: Mapped[str] = mapped_column(String(512), nullable=False)
     nexus_sig_pub: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     accept_failover: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    trust_bans: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    last_tombstone_cursor: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    last_locator_cursor: Mapped[str | None] = mapped_column(String(320), nullable=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="unreachable")
     last_sync_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_heartbeat_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -203,6 +208,7 @@ class ConstellationLocator(Base):
     """Minimal locator record for opted-in Constellation DM servers (supports unlisted)."""
 
     __tablename__ = "constellation_locators"
+    __table_args__ = (Index("ix_constellation_locators_updated_domain", "updated_at", "domain"),)
 
     domain: Mapped[str] = mapped_column(String(253), primary_key=True)
     community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
@@ -224,12 +230,19 @@ class ConstellationBanTombstone(Base):
     """
 
     __tablename__ = "constellation_ban_tombstones"
+    __table_args__ = (
+        Index("ix_constellation_ban_tombstones_updated_domain", "updated_at", "domain"),
+    )
 
     domain: Mapped[str] = mapped_column(String(253), primary_key=True)
     reason: Mapped[str] = mapped_column(String(512), nullable=False, default="delisted_by_operator")
     source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)
     delisted_at: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     relisted_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    updated_at: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    tombstone_signature_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class MeshSyncReplayNonce(Base):

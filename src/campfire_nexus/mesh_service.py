@@ -15,7 +15,7 @@ from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from campfire_nexus.config import NexusSettings
@@ -25,6 +25,7 @@ from campfire_nexus.constellation import (
     hash_sync_nonce,
     sign_constellation_mesh_roster,
     sign_mesh_sync_payload,
+    verify_ban_tombstone,
     verify_locator_attestation,
     verify_mesh_sync_payload,
 )
@@ -199,9 +200,11 @@ def ensure_nexus_identity_and_peers(
         for pid, peer_cfg in configured.items():
             url = str(peer_cfg["url"]).strip().rstrip("/")
             accept = bool(peer_cfg.get("accept_failover", True))
+            trust_bans = bool(peer_cfg.get("trust_bans", cfg.NEXUS_TRUST_PEER_BANS))
             if pid in existing_rows:
                 existing_rows[pid].url = url
                 existing_rows[pid].accept_failover = accept
+                existing_rows[pid].trust_bans = trust_bans
             else:
                 session.add(
                     ConstellationPeerState(
@@ -209,6 +212,7 @@ def ensure_nexus_identity_and_peers(
                         url=url,
                         nexus_sig_pub=None,
                         accept_failover=accept,
+                        trust_bans=trust_bans,
                         status="unreachable",
                         consecutive_failures=0,
                     )
@@ -284,6 +288,146 @@ def is_domain_banned(session: Session, domain: str) -> bool:
     return tomb.relisted_at is None or int(tomb.delisted_at) > int(tomb.relisted_at)
 
 
+DEFAULT_SYNC_TOMBSTONE_PAGE_SIZE = 25
+DEFAULT_SYNC_LOCATOR_PAGE_SIZE = 40
+_MAX_SYNC_PAGES_PER_ROUND = 250
+
+
+def encode_sync_cursor(updated_at: int, domain: str) -> str:
+    return f"{int(updated_at)}|{domain.strip().lower()}"
+
+
+def decode_sync_cursor(cursor: str | None) -> tuple[int, str] | None:
+    if not cursor or not isinstance(cursor, str) or len(cursor) > 320:
+        return None
+    parts = cursor.split("|", 1)
+    if len(parts) != 2:
+        return None
+    raw_ts, raw_dom = parts[0].strip(), parts[1].strip().lower()
+    if not raw_dom or not raw_ts.isdigit():
+        return None
+    return int(raw_ts), raw_dom
+
+
+def _serialize_tombstone(t: ConstellationBanTombstone) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "domain": t.domain,
+        "reason": t.reason,
+        "delisted_at": int(t.delisted_at),
+        "relisted_at": int(t.relisted_at) if t.relisted_at is not None else None,
+        "updated_at": int(t.updated_at or max(int(t.delisted_at), int(t.relisted_at or 0))),
+    }
+    if t.tombstone_signature_json:
+        with contextlib.suppress(TypeError, json.JSONDecodeError):
+            item["tombstone_signature"] = json.loads(t.tombstone_signature_json)
+    return item
+
+
+def _serialize_locator(loc: ConstellationLocator) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "domain": loc.domain,
+        "community_id": loc.community_id,
+        "api_base_url": loc.api_base_url,
+        "server_sig_fingerprint_sha384": loc.server_sig_fingerprint_sha384,
+        "expires_at": int(loc.expires_at),
+        "updated_at": int(loc.updated_at),
+    }
+    if loc.locator_attestation_json:
+        with contextlib.suppress(TypeError, json.JSONDecodeError):
+            item["locator_attestation"] = json.loads(loc.locator_attestation_json)
+    return item
+
+
+def export_sync_records_page(
+    session: Session,
+    *,
+    now: int,
+    since_tombstone_cursor: str | None = None,
+    since_locator_cursor: str | None = None,
+    tombstone_limit: int = DEFAULT_SYNC_TOMBSTONE_PAGE_SIZE,
+    locator_limit: int = DEFAULT_SYNC_LOCATOR_PAGE_SIZE,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, str | None, bool, bool]:
+    """Export one keyset-paginated delta page of tombstones and active locators (RM-6)."""
+    t_lim = max(1, min(int(tombstone_limit), 500))
+    l_lim = max(1, min(int(locator_limit), 1000))
+
+    tomb_stmt = select(ConstellationBanTombstone)
+    t_cur = decode_sync_cursor(since_tombstone_cursor)
+    if t_cur is not None:
+        c_ts, c_dom = t_cur
+        tomb_stmt = tomb_stmt.where(
+            or_(
+                ConstellationBanTombstone.updated_at > c_ts,
+                and_(
+                    ConstellationBanTombstone.updated_at == c_ts,
+                    ConstellationBanTombstone.domain > c_dom,
+                ),
+            )
+        )
+    tomb_rows = list(
+        session.scalars(
+            tomb_stmt.order_by(
+                ConstellationBanTombstone.updated_at.asc(),
+                ConstellationBanTombstone.domain.asc(),
+            ).limit(t_lim + 1)
+        ).all()
+    )
+    has_more_tombs = len(tomb_rows) > t_lim
+    tomb_page = tomb_rows[:t_lim]
+    next_tomb_cursor = (
+        encode_sync_cursor(
+            int(
+                tomb_page[-1].updated_at
+                or max(int(tomb_page[-1].delisted_at), int(tomb_page[-1].relisted_at or 0))
+            ),
+            tomb_page[-1].domain,
+        )
+        if tomb_page
+        else since_tombstone_cursor
+    )
+
+    loc_stmt = select(ConstellationLocator).where(
+        ConstellationLocator.allow_constellation_dms.is_(True),
+        ConstellationLocator.expires_at > now,
+    )
+    l_cur = decode_sync_cursor(since_locator_cursor)
+    if l_cur is not None:
+        c_ts, c_dom = l_cur
+        loc_stmt = loc_stmt.where(
+            or_(
+                ConstellationLocator.updated_at > c_ts,
+                and_(
+                    ConstellationLocator.updated_at == c_ts,
+                    ConstellationLocator.domain > c_dom,
+                ),
+            )
+        )
+    loc_rows = list(
+        session.scalars(
+            loc_stmt.order_by(
+                ConstellationLocator.updated_at.asc(),
+                ConstellationLocator.domain.asc(),
+            ).limit(l_lim + 1)
+        ).all()
+    )
+    has_more_locs = len(loc_rows) > l_lim
+    loc_page = loc_rows[:l_lim]
+    next_loc_cursor = (
+        encode_sync_cursor(int(loc_page[-1].updated_at), loc_page[-1].domain)
+        if loc_page
+        else since_locator_cursor
+    )
+
+    return (
+        [_serialize_tombstone(t) for t in tomb_page],
+        [_serialize_locator(loc) for loc in loc_page],
+        next_tomb_cursor,
+        next_loc_cursor,
+        has_more_tombs,
+        has_more_locs,
+    )
+
+
 def export_sync_records(
     session: Session,
     *,
@@ -295,15 +439,6 @@ def export_sync_records(
         .order_by(ConstellationBanTombstone.delisted_at.desc())
         .limit(500)
     ).all()
-    tombstones = [
-        {
-            "domain": t.domain,
-            "reason": t.reason,
-            "delisted_at": int(t.delisted_at),
-            "relisted_at": int(t.relisted_at) if t.relisted_at is not None else None,
-        }
-        for t in tomb_rows
-    ]
     loc_rows = session.scalars(
         select(ConstellationLocator)
         .where(
@@ -313,20 +448,10 @@ def export_sync_records(
         .order_by(ConstellationLocator.updated_at.desc())
         .limit(1000)
     ).all()
-    locators: list[dict[str, Any]] = []
-    for loc in loc_rows:
-        item: dict[str, Any] = {
-            "domain": loc.domain,
-            "community_id": loc.community_id,
-            "api_base_url": loc.api_base_url,
-            "server_sig_fingerprint_sha384": loc.server_sig_fingerprint_sha384,
-            "expires_at": int(loc.expires_at),
-        }
-        if loc.locator_attestation_json:
-            with contextlib.suppress(TypeError, json.JSONDecodeError):
-                item["locator_attestation"] = json.loads(loc.locator_attestation_json)
-        locators.append(item)
-    return tombstones, locators
+    return (
+        [_serialize_tombstone(t) for t in tomb_rows],
+        [_serialize_locator(loc) for loc in loc_rows],
+    )
 
 
 def merge_sync_records(
@@ -340,10 +465,13 @@ def merge_sync_records(
     local_nexus_id: str | None = None,
     skew_seconds: int = 300,
     trust_peer_bans: bool = True,
+    sender_sig_pub: bytes | None = None,
 ) -> tuple[int, int]:
-    """Merge tombstones and active non-banned locators received from a peered supernode."""
+    """Bulk-merge tombstones and active non-banned locators received from a peered supernode."""
     accepted_tombs = 0
     max_delisted_at = now + max(0, int(skew_seconds))
+    parsed_tombs: list[tuple[str, str, int, int | None, int, str | None]] = []
+    tomb_domains: set[str] = set()
     for item in tombstones if trust_peer_bans else ():
         if not isinstance(item, dict):
             continue
@@ -364,49 +492,34 @@ def merge_sync_records(
             or relisted_at > max_delisted_at
         ):
             continue
+        sig_env = item.get("tombstone_signature")
+        sig_json: str | None = None
+        if sig_env is not None:
+            if sender_sig_pub is not None:
+                try:
+                    vt = verify_ban_tombstone(
+                        sig_env,
+                        sender_sig_pub,
+                        expected_issuer_nexus_id=sender_nexus_id,
+                        max_timestamp=max_delisted_at,
+                    )
+                except CardVerificationError:
+                    continue
+                if (
+                    vt["domain"].strip().lower() != domain
+                    or int(vt["delisted_at"]) != delisted_at
+                    or vt.get("relisted_at") != relisted_at
+                    or str(vt.get("reason", "")).strip()[:512] != reason
+                ):
+                    continue
+            sig_json = json.dumps(sig_env, sort_keys=True, separators=(",", ":"))
         incoming_latest = max(delisted_at, relisted_at if relisted_at is not None else 0)
-        existing = session.get(ConstellationBanTombstone, domain)
-        if existing is None:
-            session.add(
-                ConstellationBanTombstone(
-                    domain=domain,
-                    reason=reason,
-                    source_nexus_id=sender_nexus_id,
-                    delisted_at=delisted_at,
-                    relisted_at=relisted_at,
-                )
-            )
-            accepted_tombs += 1
-        else:
-            # Local tombstone sovereignty: remote peers can NEVER override or relist a
-            # tombstone issued by this Nexus node.
-            if local_nexus_id and existing.source_nexus_id == local_nexus_id:
-                continue
-            # Cross-peer relist guard: only the issuing peer may propagate a relist
-            # for its own tombstone.
-            if relisted_at is not None and existing.source_nexus_id != sender_nexus_id:
-                continue
-            existing_latest = max(
-                int(existing.delisted_at),
-                int(existing.relisted_at) if existing.relisted_at is not None else 0,
-            )
-            if incoming_latest > existing_latest or (
-                incoming_latest == existing_latest
-                and relisted_at is None
-                and existing.relisted_at is not None
-            ):
-                existing.reason = reason
-                existing.source_nexus_id = sender_nexus_id
-                existing.delisted_at = delisted_at
-                existing.relisted_at = relisted_at
-                accepted_tombs += 1
-        # Enforce ban immediately iff the merged tombstone state is banned.
-        if is_domain_banned(session, domain):
-            session.execute(
-                delete(ConstellationLocator).where(ConstellationLocator.domain == domain)
-            )
+        parsed_tombs.append((domain, reason, delisted_at, relisted_at, incoming_latest, sig_json))
+        tomb_domains.add(domain)
 
-    accepted_locs = 0
+    # Also collect locator domains up front for bulk lookups.
+    parsed_locs: list[tuple[str, str | None, str, str, int, str | None]] = []
+    loc_domains: set[str] = set()
     for item in locators:
         if not isinstance(item, dict):
             continue
@@ -442,8 +555,6 @@ def merge_sync_records(
             or exp - now > _MAX_LOCATOR_SYNC_TTL
         ):
             continue
-        if is_domain_banned(session, domain):
-            continue
         att_env = item.get("locator_attestation")
         att_json: str | None = None
         if att_env is not None:
@@ -464,22 +575,113 @@ def merge_sync_records(
             ):
                 continue
             att_json = json.dumps(att_env, sort_keys=True, separators=(",", ":"))
-        existing_loc = session.get(ConstellationLocator, domain)
-        if existing_loc is None:
-            session.add(
-                ConstellationLocator(
-                    domain=domain,
-                    community_id=cid_clean,
-                    api_base_url=api_url,
-                    server_sig_fingerprint_sha384=fp,
-                    list_publicly=False,
-                    allow_constellation_dms=True,
-                    source_nexus_id=sender_nexus_id,
-                    locator_attestation_json=att_json,
-                    expires_at=exp,
-                    updated_at=now,
+        parsed_locs.append((domain, cid_clean, api_url, fp, exp, att_json))
+        loc_domains.add(domain)
+
+    all_tomb_lookup = tomb_domains | loc_domains
+    existing_tombs: dict[str, ConstellationBanTombstone] = {}
+    if all_tomb_lookup:
+        existing_tombs = {
+            row.domain: row
+            for row in session.scalars(
+                select(ConstellationBanTombstone).where(
+                    ConstellationBanTombstone.domain.in_(all_tomb_lookup)
                 )
+            ).all()
+        }
+
+    new_tombs: list[ConstellationBanTombstone] = []
+    banned_domains_to_delete: set[str] = set()
+    for domain, reason, delisted_at, relisted_at, incoming_latest, sig_json in parsed_tombs:
+        existing = existing_tombs.get(domain)
+        if existing is None:
+            obj = ConstellationBanTombstone(
+                domain=domain,
+                reason=reason,
+                source_nexus_id=sender_nexus_id,
+                delisted_at=delisted_at,
+                relisted_at=relisted_at,
+                updated_at=incoming_latest,
+                tombstone_signature_json=sig_json,
             )
+            new_tombs.append(obj)
+            existing_tombs[domain] = obj
+            accepted_tombs += 1
+        else:
+            # Local tombstone sovereignty: remote peers can NEVER override or relist a
+            # tombstone issued by this Nexus node.
+            if local_nexus_id and existing.source_nexus_id == local_nexus_id:
+                continue
+            # Never let an unsigned record overwrite a PQ-signed tombstone.
+            if existing.tombstone_signature_json and sig_json is None:
+                continue
+            # Cross-peer relist guard: only the issuing peer may propagate a relist
+            # for its own tombstone.
+            if relisted_at is not None and existing.source_nexus_id != sender_nexus_id:
+                continue
+            existing_latest = max(
+                int(existing.delisted_at),
+                int(existing.relisted_at) if existing.relisted_at is not None else 0,
+            )
+            if incoming_latest > existing_latest or (
+                incoming_latest == existing_latest
+                and relisted_at is None
+                and existing.relisted_at is not None
+            ):
+                existing.reason = reason
+                existing.source_nexus_id = sender_nexus_id
+                existing.delisted_at = delisted_at
+                existing.relisted_at = relisted_at
+                existing.updated_at = incoming_latest
+                existing.tombstone_signature_json = sig_json or existing.tombstone_signature_json
+                accepted_tombs += 1
+
+        cur = existing_tombs[domain]
+        if cur.relisted_at is None or int(cur.delisted_at) > int(cur.relisted_at):
+            banned_domains_to_delete.add(domain)
+
+    if new_tombs:
+        session.add_all(new_tombs)
+    if banned_domains_to_delete:
+        session.execute(
+            delete(ConstellationLocator).where(
+                ConstellationLocator.domain.in_(banned_domains_to_delete)
+            )
+        )
+
+    existing_locs: dict[str, ConstellationLocator] = {}
+    if loc_domains:
+        existing_locs = {
+            row.domain: row
+            for row in session.scalars(
+                select(ConstellationLocator).where(ConstellationLocator.domain.in_(loc_domains))
+            ).all()
+        }
+
+    accepted_locs = 0
+    new_locs: list[ConstellationLocator] = []
+    for domain, cid_clean, api_url, fp, exp, att_json in parsed_locs:
+        tomb = existing_tombs.get(domain)
+        if tomb is not None and (
+            tomb.relisted_at is None or int(tomb.delisted_at) > int(tomb.relisted_at)
+        ):
+            continue
+        existing_loc = existing_locs.get(domain)
+        if existing_loc is None:
+            loc_obj = ConstellationLocator(
+                domain=domain,
+                community_id=cid_clean,
+                api_base_url=api_url,
+                server_sig_fingerprint_sha384=fp,
+                list_publicly=False,
+                allow_constellation_dms=True,
+                source_nexus_id=sender_nexus_id,
+                locator_attestation_json=att_json,
+                expires_at=exp,
+                updated_at=now,
+            )
+            new_locs.append(loc_obj)
+            existing_locs[domain] = loc_obj
             accepted_locs += 1
         elif (
             local_nexus_id
@@ -490,11 +692,7 @@ def merge_sync_records(
                 existing_loc.server_sig_fingerprint_sha384 != fp
                 or existing_loc.api_base_url != api_url
             )
-        ):
-            # Never allow peer-gossiped locator to hijack an active directly-checked-in server.
-            continue
-        elif existing_loc.locator_attestation_json and att_json is None:
-            # Never overwrite a PQ-signed attested locator with an unsigned gossip record.
+        ) or (existing_loc.locator_attestation_json and att_json is None):
             continue
         elif exp > existing_loc.expires_at or (
             att_json is not None and not existing_loc.locator_attestation_json
@@ -510,6 +708,9 @@ def merge_sync_records(
             existing_loc.updated_at = now
             accepted_locs += 1
 
+    if new_locs:
+        session.add_all(new_locs)
+    session.flush()
     return accepted_tombs, accepted_locs
 
 
@@ -518,7 +719,26 @@ async def sync_constellation_mesh_once(
     *,
     now: int | None = None,
 ) -> dict[str, int]:
-    """Probe and exchange signed tombstones & locators with all configured NEXUS_PEERS."""
+    """Probe and exchange signed paginated tombstones & locators with all NEXUS_PEERS."""
+    # Serialize concurrent mesh sync runs on the same event loop to prevent cursor races.
+    loop = asyncio.get_running_loop()
+    sync_locks: dict[int, asyncio.Lock] = getattr(app_state, "_mesh_sync_locks", None) or {}
+    app_state._mesh_sync_locks = sync_locks
+    loop_key = id(loop)
+    sync_lock = sync_locks.get(loop_key)
+    if sync_lock is None:
+        sync_lock = asyncio.Lock()
+        sync_locks[loop_key] = sync_lock
+    async with sync_lock:
+        return await _sync_constellation_mesh_once_locked(app_state, now=now)
+
+
+async def _sync_constellation_mesh_once_locked(
+    app_state: Any,
+    *,
+    now: int | None = None,
+) -> dict[str, int]:
+    """Internal locked implementation of ``sync_constellation_mesh_once``."""
     cfg: NexusSettings = app_state.settings
     sf: sessionmaker[Session] = app_state.session_factory
     client: NexusHttpClientProtocol = app_state.http_client
@@ -526,32 +746,28 @@ async def sync_constellation_mesh_once(
     mesh_cache: MeshStatusCache = app_state.mesh_status_cache
     ts = int(time.time()) if now is None else int(now)
 
-    def _load_sync_state() -> tuple[
-        list[tuple[str, str, bytes | None]],
-        list[dict[str, Any]],
-        list[dict[str, Any]],
-    ]:
+    def _load_peers() -> list[tuple[str, str, bytes | None, bool, str | None, str | None]]:
         with sf() as session:
             peer_rows = list(session.scalars(select(ConstellationPeerState)).all())
-            exported_tombs, exported_locs = export_sync_records(session, now=ts)
-            peer_tuples = [
+            return [
                 (
                     str(p.nexus_id),
                     str(p.url).rstrip("/"),
                     bytes(p.nexus_sig_pub) if p.nexus_sig_pub else None,
+                    bool(getattr(p, "trust_bans", True)),
+                    getattr(p, "last_tombstone_cursor", None),
+                    getattr(p, "last_locator_cursor", None),
                 )
                 for p in peer_rows
             ]
-            return peer_tuples, exported_tombs, exported_locs
 
-    peer_items, tombstones, locators = await asyncio.to_thread(_load_sync_state)
+    peer_items = await asyncio.to_thread(_load_peers)
 
     ok_count = 0
     fail_count = 0
-    for peer_id, peer_url, peer_pub in peer_items:
+    for peer_id, peer_url, peer_pub, peer_trust_bans, tomb_cur, loc_cur in peer_items:
         t0 = time.monotonic()
         try:
-            # Bootstrap/verify peer pubkey if not yet cached.
             if peer_pub is None:
                 info_resp = await client.get(
                     f"{peer_url}/api/v1/nexus/info",
@@ -572,68 +788,118 @@ async def sync_constellation_mesh_once(
                     raise CardVerificationError("peer pubkey fingerprint mismatch")
                 peer_pub = fetched_pub
 
-            nonce = secrets.token_hex(16)
-            envelope = await asyncio.to_thread(
-                sign_mesh_sync_payload,
-                sender_priv=identity.sig_private_key,
-                sender_nexus_id=identity.nexus_id,
-                sender_nexus_url=identity.nexus_url,
-                timestamp=ts,
-                nonce=nonce,
-                delisted_tombstones=tombstones,
-                locators=locators,
-            )
-            sync_resp = await client.post(
-                f"{peer_url}/api/v1/nexus/mesh/sync",
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                content=json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                allowlist=cfg.allowlist_tuple,
-                timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
-                max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
-            )
-            if sync_resp.status_code != 200:
-                raise NexusTransportError(f"sync HTTP {sync_resp.status_code}")
-            reply = json.loads(sync_resp.content.decode("utf-8"))
-            verified = await asyncio.to_thread(
-                verify_mesh_sync_payload,
-                reply.get("payload", {}),
-                str(reply.get("signature", "")),
-                peer_pub,
-                now=ts,
-                max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-            )
-            latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+            cur_t = tomb_cur
+            cur_l = loc_cur
+            for _page_idx in range(_MAX_SYNC_PAGES_PER_ROUND):
 
-            def _commit_sync_ok(
-                _peer_id: str = peer_id,
-                _peer_pub: bytes = peer_pub,
-                _latency_ms: int = latency_ms,
-                _verified: dict[str, Any] = verified,
-            ) -> None:
-                with sf() as session:
-                    db_peer = session.get(ConstellationPeerState, _peer_id)
-                    if db_peer is not None:
-                        db_peer.nexus_sig_pub = _peer_pub
-                        db_peer.status = "online"
-                        db_peer.last_sync_at = ts
-                        db_peer.last_heartbeat_at = ts
-                        db_peer.latency_ms = _latency_ms
-                        db_peer.consecutive_failures = 0
-                        db_peer.last_error = None
-                    merge_sync_records(
-                        session,
-                        sender_nexus_id=_peer_id,
-                        tombstones=_verified["delisted_tombstones"],
-                        locators=_verified["locators"],
-                        now=ts,
-                        require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
-                        local_nexus_id=identity.nexus_id,
-                        skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                        trust_peer_bans=bool(getattr(cfg, "NEXUS_TRUST_PEER_BANS", True)),
-                    )
-                    session.commit()
+                def _export_page(
+                    _ct: str | None = cur_t,
+                    _cl: str | None = cur_l,
+                ) -> tuple[
+                    list[dict[str, Any]],
+                    list[dict[str, Any]],
+                    str | None,
+                    str | None,
+                    bool,
+                    bool,
+                ]:
+                    with sf() as session:
+                        return export_sync_records_page(
+                            session,
+                            now=ts,
+                            since_tombstone_cursor=_ct,
+                            since_locator_cursor=_cl,
+                        )
 
-            await asyncio.to_thread(_commit_sync_ok)
+                out_tombs, out_locs, out_nt, out_nl, out_more_t, out_more_l = (
+                    await asyncio.to_thread(_export_page)
+                )
+                nonce = secrets.token_hex(16)
+                envelope = await asyncio.to_thread(
+                    sign_mesh_sync_payload,
+                    sender_priv=identity.sig_private_key,
+                    sender_nexus_id=identity.nexus_id,
+                    sender_nexus_url=identity.nexus_url,
+                    timestamp=ts,
+                    nonce=nonce,
+                    delisted_tombstones=out_tombs,
+                    locators=out_locs,
+                    since_tombstone_cursor=cur_t,
+                    since_locator_cursor=cur_l,
+                    next_tombstone_cursor=out_nt,
+                    next_locator_cursor=out_nl,
+                    has_more_tombstones=out_more_t,
+                    has_more_locators=out_more_l,
+                )
+                sync_resp = await client.post(
+                    f"{peer_url}/api/v1/nexus/mesh/sync",
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                    content=json.dumps(envelope, sort_keys=True, separators=(",", ":")).encode(
+                        "utf-8"
+                    ),
+                    allowlist=cfg.allowlist_tuple,
+                    timeout=cfg.NEXUS_CALLBACK_TIMEOUT_SECONDS,
+                    max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
+                )
+                if sync_resp.status_code != 200:
+                    raise NexusTransportError(f"sync HTTP {sync_resp.status_code}")
+                reply = json.loads(sync_resp.content.decode("utf-8"))
+                verified = await asyncio.to_thread(
+                    verify_mesh_sync_payload,
+                    reply.get("payload", {}),
+                    str(reply.get("signature", "")),
+                    peer_pub,
+                    now=ts,
+                    max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                )
+                latency_ms = max(0, int((time.monotonic() - t0) * 1000))
+                rep_nt = verified.get("next_tombstone_cursor")
+                rep_nl = verified.get("next_locator_cursor")
+                if isinstance(rep_nt, str):
+                    cur_t = rep_nt
+                if isinstance(rep_nl, str):
+                    cur_l = rep_nl
+
+                def _commit_sync_page(
+                    _peer_id: str = peer_id,
+                    _peer_pub: bytes = peer_pub,
+                    _latency_ms: int = latency_ms,
+                    _verified: dict[str, Any] = verified,
+                    _ct: str | None = cur_t,
+                    _cl: str | None = cur_l,
+                    _trust_bans: bool = peer_trust_bans,
+                ) -> None:
+                    with sf() as session:
+                        db_peer = session.get(ConstellationPeerState, _peer_id)
+                        if db_peer is not None:
+                            db_peer.nexus_sig_pub = _peer_pub
+                            db_peer.status = "online"
+                            db_peer.last_sync_at = ts
+                            db_peer.last_heartbeat_at = ts
+                            db_peer.latency_ms = _latency_ms
+                            db_peer.consecutive_failures = 0
+                            db_peer.last_error = None
+                            db_peer.last_tombstone_cursor = _ct
+                            db_peer.last_locator_cursor = _cl
+                        merge_sync_records(
+                            session,
+                            sender_nexus_id=_peer_id,
+                            tombstones=_verified["delisted_tombstones"],
+                            locators=_verified["locators"],
+                            now=ts,
+                            require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
+                            local_nexus_id=identity.nexus_id,
+                            skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                            trust_peer_bans=_trust_bans,
+                            sender_sig_pub=_peer_pub,
+                        )
+                        session.commit()
+
+                await asyncio.to_thread(_commit_sync_page)
+                rep_more_t = bool(verified.get("has_more_tombstones", False))
+                rep_more_l = bool(verified.get("has_more_locators", False))
+                if not rep_more_t and not rep_more_l:
+                    break
             ok_count += 1
         except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
             logger.warning("Mesh sync failed for peer %s: %s", peer_id[:12], exc)

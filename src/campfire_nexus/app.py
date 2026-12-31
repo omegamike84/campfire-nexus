@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session, aliased, sessionmaker
 from campfire_nexus import __version__
 from campfire_nexus.config import NexusSettings
 from campfire_nexus.constellation import (
+    sign_ban_tombstone,
     sign_constellation_voucher,
     sign_mesh_sync_payload,
     verify_locator_attestation,
@@ -42,7 +43,7 @@ from campfire_nexus.mesh_service import (
     SignedRosterCache,
     build_mesh_status_response,
     ensure_nexus_identity_and_peers,
-    export_sync_records,
+    export_sync_records_page,
     get_or_build_signed_mesh_roster,
     is_domain_banned,
     merge_sync_records,
@@ -1010,6 +1011,13 @@ def create_app(
         app.state.signed_roster_cache = signed_roster_cache
         app.state.ownership_cache = ownership_cache
         app.state.nexus_identity = nexus_identity
+        if cfg.NEXUS_TRUST_PROXY_HEADERS and not cfg.trusted_proxy_cidrs_tuple:
+            logger.warning(
+                "NEXUS_TRUST_PROXY_HEADERS=true has no effect without NEXUS_TRUSTED_PROXY_CIDRS; "
+                "all X-Forwarded-For headers will be ignored."
+            )
+        app.state.proxy_collapse_hits = {}
+        app.state.proxy_collapse_warned = False
 
         async def _reaper_loop() -> None:
             while True:
@@ -1101,6 +1109,26 @@ def create_app(
             request,
             trusted_proxy_cidrs=cfg.trusted_proxy_cidrs_tuple,
         )
+        # RM-11: Warn once if requests with X-Forwarded-For collapse onto one untrusted peer IP.
+        if (
+            not cfg.trusted_proxy_cidrs_tuple
+            and not getattr(request.app.state, "proxy_collapse_warned", False)
+            and request.headers.get("x-forwarded-for")
+            and request.client
+            and request.client.host
+        ):
+            hits: dict[str, int] = getattr(request.app.state, "proxy_collapse_hits", {})
+            host = request.client.host
+            hits[host] = hits.get(host, 0) + 1
+            if hits[host] >= 20:
+                request.app.state.proxy_collapse_warned = True
+                logger.warning(
+                    "Detected %d requests with X-Forwarded-For arriving from %s while "
+                    "NEXUS_TRUSTED_PROXY_CIDRS is empty. Configure NEXUS_TRUSTED_PROXY_CIDRS "
+                    "and FORWARDED_ALLOW_IPS to avoid collapsing all clients into one bucket.",
+                    hits[host],
+                    host,
+                )
         rate_limiter.check(f"{bucket}:{client_key}", limit=limit, window_seconds=60.0)
 
     def _check_daily_quota(request: Request, bucket: str, limit: int) -> None:
@@ -1346,11 +1374,37 @@ def create_app(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="domain_delisted",
                 )
+            identity: LoadedNexusIdentity = request.app.state.nexus_identity
+            is_local = row.source_nexus_id == identity.nexus_id
+            att_obj: dict[str, Any] | None = None
+            attested = is_local
+            fp_out: str | None = row.server_sig_fingerprint_sha384 if is_local else None
+            if row.locator_attestation_json:
+                with suppress(TypeError, json.JSONDecodeError, CardVerificationError):
+                    parsed_att = json.loads(row.locator_attestation_json)
+                    verified_att = verify_locator_attestation(
+                        parsed_att,
+                        now=now,
+                        max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    )
+                    if (
+                        verified_att["domain"].strip().lower() == row.domain
+                        and verified_att["api_base_url"].strip().rstrip("/") == row.api_base_url
+                        and verified_att["server_sig_fingerprint_sha384"].strip().lower()
+                        == row.server_sig_fingerprint_sha384
+                        and (verified_att.get("community_id") or None) == row.community_id
+                        and int(verified_att["expires_at"]) == int(row.expires_at)
+                    ):
+                        att_obj = parsed_att
+                        attested = True
+                        fp_out = row.server_sig_fingerprint_sha384
             return ConstellationResolveResponse(
                 domain=row.domain,
                 community_id=row.community_id,
                 api_base_url=row.api_base_url,
-                server_sig_fingerprint_sha384=row.server_sig_fingerprint_sha384,
+                server_sig_fingerprint_sha384=fp_out,
+                attested=attested,
+                locator_attestation=att_obj,
                 expires_at=row.expires_at,
                 source_nexus_id=row.source_nexus_id,
             )
@@ -1425,7 +1479,16 @@ def create_app(
                 detail="invalid_mesh_sync",
             ) from exc
 
-        def _apply() -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
+        def _apply() -> tuple[
+            int,
+            int,
+            list[dict[str, Any]],
+            list[dict[str, Any]],
+            str | None,
+            str | None,
+            bool,
+            bool,
+        ]:
             with sf() as session:
                 try:
                     record_mesh_replay_nonce(
@@ -1443,6 +1506,7 @@ def create_app(
                         detail="mesh_sync_nonce_replay",
                     ) from exc
                 db_peer = session.get(ConstellationPeerState, sender_id)
+                peer_trust_bans = bool(cfg.NEXUS_TRUST_PEER_BANS)
                 if db_peer is not None:
                     db_peer.nexus_sig_pub = peer_pub
                     db_peer.status = "online"
@@ -1450,6 +1514,7 @@ def create_app(
                     db_peer.last_heartbeat_at = now
                     db_peer.consecutive_failures = 0
                     db_peer.last_error = None
+                    peer_trust_bans = bool(getattr(db_peer, "trust_bans", peer_trust_bans))
                 n_tombs, n_locs = merge_sync_records(
                     session,
                     sender_nexus_id=sender_id,
@@ -1459,13 +1524,23 @@ def create_app(
                     require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
                     local_nexus_id=identity.nexus_id,
                     skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
-                    trust_peer_bans=bool(cfg.NEXUS_TRUST_PEER_BANS),
+                    trust_peer_bans=peer_trust_bans,
+                    sender_sig_pub=peer_pub,
                 )
-                out_tombs, out_locs = export_sync_records(session, now=now)
+                req_t_cur = verified.get("since_tombstone_cursor")
+                req_l_cur = verified.get("since_locator_cursor")
+                out_tombs, out_locs, next_t, next_l, more_t, more_l = export_sync_records_page(
+                    session,
+                    now=now,
+                    since_tombstone_cursor=req_t_cur if isinstance(req_t_cur, str) else None,
+                    since_locator_cursor=req_l_cur if isinstance(req_l_cur, str) else None,
+                )
                 session.commit()
-                return n_tombs, n_locs, out_tombs, out_locs
+                return n_tombs, n_locs, out_tombs, out_locs, next_t, next_l, more_t, more_l
 
-        n_tombs, n_locs, out_tombs, out_locs = await asyncio.to_thread(_apply)
+        n_tombs, n_locs, out_tombs, out_locs, next_t, next_l, more_t, more_l = (
+            await asyncio.to_thread(_apply)
+        )
         mesh_status_cache.invalidate()
         signed_roster_cache.invalidate()
         reply_env = await asyncio.to_thread(
@@ -1477,6 +1552,10 @@ def create_app(
             nonce=secrets.token_hex(16),
             delisted_tombstones=out_tombs,
             locators=out_locs,
+            next_tombstone_cursor=next_t,
+            next_locator_cursor=next_l,
+            has_more_tombstones=more_t,
+            has_more_locators=more_l,
         )
         return MeshSyncResponse(
             payload=reply_env["payload"],
@@ -3021,20 +3100,35 @@ def create_app(
                 _remove_mutual_edges_for_domain(session, norm_domain)
             identity: LoadedNexusIdentity = request.app.state.nexus_identity
             tomb = session.get(ConstellationBanTombstone, norm_domain)
+            delisted_ts = now if tomb is None else max(now, int(tomb.relisted_at or 0) + 1)
+            tomb_sig_env = sign_ban_tombstone(
+                issuer_priv=identity.sig_private_key,
+                issuer_nexus_id=identity.nexus_id,
+                domain=norm_domain,
+                reason=reason,
+                delisted_at=delisted_ts,
+                relisted_at=None,
+            )
+            tomb_sig_json = json.dumps(tomb_sig_env, sort_keys=True, separators=(",", ":"))
             if tomb is None:
                 session.add(
                     ConstellationBanTombstone(
                         domain=norm_domain,
                         reason=reason,
                         source_nexus_id=identity.nexus_id,
-                        delisted_at=now,
+                        delisted_at=delisted_ts,
                         relisted_at=None,
+                        updated_at=delisted_ts,
+                        tombstone_signature_json=tomb_sig_json,
                     )
                 )
             else:
                 tomb.reason = reason
                 tomb.source_nexus_id = identity.nexus_id
-                tomb.delisted_at = max(now, int(tomb.relisted_at or 0) + 1)
+                tomb.delisted_at = delisted_ts
+                tomb.relisted_at = None
+                tomb.updated_at = delisted_ts
+                tomb.tombstone_signature_json = tomb_sig_json
             session.execute(
                 delete(ConstellationLocator).where(ConstellationLocator.domain == norm_domain)
             )
@@ -3086,8 +3180,21 @@ def create_app(
                 _sync_mutual_edges_for_domain(session, norm_domain)
             if tomb is not None:
                 identity: LoadedNexusIdentity = request.app.state.nexus_identity
-                tomb.relisted_at = max(now, int(tomb.delisted_at) + 1)
+                relisted_ts = max(now, int(tomb.delisted_at) + 1)
+                tomb_sig_env = sign_ban_tombstone(
+                    issuer_priv=identity.sig_private_key,
+                    issuer_nexus_id=identity.nexus_id,
+                    domain=norm_domain,
+                    reason=tomb.reason,
+                    delisted_at=int(tomb.delisted_at),
+                    relisted_at=relisted_ts,
+                )
+                tomb.relisted_at = relisted_ts
                 tomb.source_nexus_id = identity.nexus_id
+                tomb.updated_at = relisted_ts
+                tomb.tombstone_signature_json = json.dumps(
+                    tomb_sig_env, sort_keys=True, separators=(",", ":")
+                )
             session.commit()
         ownership_cache.invalidate(norm_domain)
         snapshot_cache.invalidate_all()

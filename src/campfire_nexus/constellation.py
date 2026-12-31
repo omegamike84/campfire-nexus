@@ -8,6 +8,7 @@ import re
 from typing import Any, Final
 
 from campfire_nexus.pqc import (
+    CONSTELLATION_BAN_TOMBSTONE_SIG_DOMAIN,
     CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
     CONSTELLATION_MESH_SYNC_SIG_DOMAIN,
     CONSTELLATION_ROSTER_SIG_DOMAIN,
@@ -239,6 +240,12 @@ def sign_mesh_sync_payload(
     nonce: str,
     delisted_tombstones: list[dict[str, Any]],
     locators: list[dict[str, Any]],
+    since_tombstone_cursor: str | None = None,
+    since_locator_cursor: str | None = None,
+    next_tombstone_cursor: str | None = None,
+    next_locator_cursor: str | None = None,
+    has_more_tombstones: bool | None = None,
+    has_more_locators: bool | None = None,
 ) -> dict[str, Any]:
     """Create a PQ-signed Nexus-to-Nexus mesh sync payload."""
     payload: dict[str, Any] = {
@@ -250,6 +257,18 @@ def sign_mesh_sync_payload(
         "delisted_tombstones": delisted_tombstones[:MAX_SYNC_TOMBSTONES],
         "locators": locators[:MAX_SYNC_LOCATORS],
     }
+    if since_tombstone_cursor is not None:
+        payload["since_tombstone_cursor"] = since_tombstone_cursor
+    if since_locator_cursor is not None:
+        payload["since_locator_cursor"] = since_locator_cursor
+    if next_tombstone_cursor is not None:
+        payload["next_tombstone_cursor"] = next_tombstone_cursor
+    if next_locator_cursor is not None:
+        payload["next_locator_cursor"] = next_locator_cursor
+    if has_more_tombstones is not None:
+        payload["has_more_tombstones"] = bool(has_more_tombstones)
+    if has_more_locators is not None:
+        payload["has_more_locators"] = bool(has_more_locators)
     sig = hybrid_sign(
         sender_priv, canonical_json_compact(payload), CONSTELLATION_MESH_SYNC_SIG_DOMAIN
     )
@@ -292,6 +311,23 @@ def verify_mesh_sync_payload(
         raise CardVerificationError("Invalid delisted_tombstones list")
     if not isinstance(locators, list) or len(locators) > MAX_SYNC_LOCATORS:
         raise CardVerificationError("Invalid locators list")
+    for cur_field in (
+        "since_tombstone_cursor",
+        "since_locator_cursor",
+        "next_tombstone_cursor",
+        "next_locator_cursor",
+    ):
+        if cur_field in payload and payload[cur_field] is not None:
+            cv = payload[cur_field]
+            if not isinstance(cv, str) or len(cv) > 320:
+                raise CardVerificationError(f"Invalid {cur_field}")
+    for flag_field in ("has_more_tombstones", "has_more_locators"):
+        if (
+            flag_field in payload
+            and payload[flag_field] is not None
+            and not isinstance(payload[flag_field], bool)
+        ):
+            raise CardVerificationError(f"Invalid {flag_field}")
     sig_bytes = decode_b64_exact(sig_b64, HYBRID_SIG_LEN, "sync.signature")
     if not sig_verify(
         sender_sig_pub,
@@ -397,3 +433,82 @@ def verify_locator_attestation(
     ):
         raise CardVerificationError("Invalid locator attestation hybrid signature")
     return att
+
+
+def sign_ban_tombstone(
+    *,
+    issuer_priv: bytes,
+    issuer_nexus_id: str,
+    domain: str,
+    reason: str,
+    delisted_at: int,
+    relisted_at: int | None,
+) -> dict[str, Any]:
+    """Create a PQ-signed Constellation ban/relist tombstone envelope (RM-6)."""
+    tombstone: dict[str, Any] = {
+        "v": 1,
+        "domain": domain.strip().lower(),
+        "reason": str(reason).strip()[:512] or "delisted_by_operator",
+        "issuer_nexus_id": issuer_nexus_id.strip().lower(),
+        "delisted_at": int(delisted_at),
+        "relisted_at": int(relisted_at) if relisted_at is not None else None,
+    }
+    sig = hybrid_sign(
+        issuer_priv,
+        canonical_json_compact(tombstone),
+        CONSTELLATION_BAN_TOMBSTONE_SIG_DOMAIN,
+    )
+    return {
+        "tombstone": tombstone,
+        "signature": base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def verify_ban_tombstone(
+    envelope: dict[str, Any],
+    issuer_sig_pub: bytes,
+    *,
+    expected_issuer_nexus_id: str | None = None,
+    max_timestamp: int | None = None,
+) -> dict[str, Any]:
+    """Verify a PQ-signed Constellation ban/relist tombstone envelope (RM-6)."""
+    if not isinstance(envelope, dict):
+        raise CardVerificationError("Tombstone signature envelope must be an object")
+    tomb = envelope.get("tombstone")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(tomb, dict):
+        raise CardVerificationError("Tombstone payload must be an object")
+    if tomb.get("v") != 1:
+        raise CardVerificationError("Unsupported tombstone version")
+    issuer_id = tomb.get("issuer_nexus_id")
+    if not isinstance(issuer_id, str) or not _HEX96_RE.fullmatch(issuer_id):
+        raise CardVerificationError("Invalid tombstone issuer_nexus_id")
+    if issuer_id != sig_fingerprint_sha384(issuer_sig_pub).hex():
+        raise CardVerificationError("Tombstone issuer_nexus_id does not match issuer key")
+    if expected_issuer_nexus_id and issuer_id != expected_issuer_nexus_id.strip().lower():
+        raise CardVerificationError("Tombstone issuer_nexus_id does not match expected issuer")
+    domain = tomb.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        raise CardVerificationError("Tombstone domain must be non-empty")
+    delisted_at = tomb.get("delisted_at")
+    relisted_at = tomb.get("relisted_at")
+    if not isinstance(delisted_at, int) or isinstance(delisted_at, bool):
+        raise CardVerificationError("Tombstone delisted_at must be an integer")
+    if relisted_at is not None and (
+        not isinstance(relisted_at, int) or isinstance(relisted_at, bool)
+    ):
+        raise CardVerificationError("Tombstone relisted_at must be an integer or null")
+    if max_timestamp is not None:
+        if delisted_at > max_timestamp:
+            raise CardVerificationError("Tombstone delisted_at exceeds clock skew window")
+        if relisted_at is not None and relisted_at > max_timestamp:
+            raise CardVerificationError("Tombstone relisted_at exceeds clock skew window")
+    sig_bytes = decode_b64_exact(sig_b64, HYBRID_SIG_LEN, "tombstone.signature")
+    if not sig_verify(
+        issuer_sig_pub,
+        canonical_json_compact(tomb),
+        sig_bytes,
+        domain_prefix=CONSTELLATION_BAN_TOMBSTONE_SIG_DOMAIN,
+    ):
+        raise CardVerificationError("Invalid tombstone hybrid signature")
+    return tomb
