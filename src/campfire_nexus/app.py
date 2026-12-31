@@ -39,10 +39,11 @@ from campfire_nexus.constellation import (
 from campfire_nexus.mesh_service import (
     LoadedNexusIdentity,
     MeshStatusCache,
+    SignedRosterCache,
     build_mesh_status_response,
-    build_signed_mesh_roster,
     ensure_nexus_identity_and_peers,
     export_sync_records,
+    get_or_build_signed_mesh_roster,
     is_domain_banned,
     merge_sync_records,
     prune_constellation_records,
@@ -981,6 +982,7 @@ def create_app(
     )
     snapshot_cache = SnapshotCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
     mesh_status_cache = MeshStatusCache(ttl_seconds=cfg.NEXUS_SNAPSHOT_CACHE_TTL_SECONDS)
+    signed_roster_cache = SignedRosterCache(ttl_seconds=cfg.NEXUS_ROSTER_CACHE_TTL_SECONDS)
     ownership_cache = OwnershipVerificationCache(ttl_seconds=cfg.NEXUS_OWNERSHIP_CACHE_TTL_SECONDS)
 
     @asynccontextmanager
@@ -1005,6 +1007,7 @@ def create_app(
         app.state.daily_rate_limiter = daily_rate_limiter
         app.state.snapshot_cache = snapshot_cache
         app.state.mesh_status_cache = mesh_status_cache
+        app.state.signed_roster_cache = signed_roster_cache
         app.state.ownership_cache = ownership_cache
         app.state.nexus_identity = nexus_identity
 
@@ -1171,9 +1174,10 @@ def create_app(
                 max_bytes=cfg.NEXUS_CALLBACK_MAX_BYTES,
             )
         except NexusTransportError as exc:
+            logger.warning("Ownership callback failed: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"ownership_callback_failed: {exc}",
+                detail="ownership_callback_failed",
             ) from exc
 
         if resp.status_code != 200:
@@ -1277,11 +1281,14 @@ def create_app(
 
     @app.get("/api/v1/nexus/info", response_model=NexusInfoResponse, tags=["constellation"])
     def nexus_info(request: Request) -> NexusInfoResponse:
+        _check_rate_limit(request, "info", cfg.NEXUS_RATE_LIMIT_INFO_PER_MINUTE)
         now = int(clock())
         identity: LoadedNexusIdentity = request.app.state.nexus_identity
         sf = _session_factory(request)
         with sf() as session:
-            roster = build_signed_mesh_roster(session, identity, now=now)
+            roster = get_or_build_signed_mesh_roster(
+                session, identity, signed_roster_cache, now=now
+            )
         return NexusInfoResponse(
             nexus_id=identity.nexus_id,
             nexus_url=identity.nexus_url,
@@ -1392,9 +1399,10 @@ def create_app(
                     raise CardVerificationError("pubkey_mismatch")
                 peer_pub = fetched
             except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
+                logger.warning("Peer key bootstrap failed: %s", type(exc).__name__)
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"peer_key_bootstrap_failed: {exc}",
+                    detail="peer_key_bootstrap_failed",
                 ) from exc
 
         try:
@@ -1408,9 +1416,10 @@ def create_app(
                     max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
                 )
         except CardVerificationError as exc:
+            logger.warning("Invalid mesh sync payload: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"invalid_mesh_sync: {exc}",
+                detail="invalid_mesh_sync",
             ) from exc
 
         def _apply() -> tuple[int, int, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1447,6 +1456,7 @@ def create_app(
                     require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
                     local_nexus_id=identity.nexus_id,
                     skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    trust_peer_bans=bool(cfg.NEXUS_TRUST_PEER_BANS),
                 )
                 out_tombs, out_locs = export_sync_records(session, now=now)
                 session.commit()
@@ -1454,6 +1464,7 @@ def create_app(
 
         n_tombs, n_locs, out_tombs, out_locs = await asyncio.to_thread(_apply)
         mesh_status_cache.invalidate()
+        signed_roster_cache.invalidate()
         reply_env = await asyncio.to_thread(
             sign_mesh_sync_payload,
             sender_priv=identity.sig_private_key,
@@ -1496,9 +1507,10 @@ def create_app(
                     now=now,
                 )
         except CardVerificationError as exc:
+            logger.warning("Invalid server card: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_server_card: {exc}",
+                detail="invalid_server_card",
             ) from exc
 
         parsed_api = urlsplit(verified.api_base_url)
@@ -1613,9 +1625,10 @@ def create_app(
                     max_clock_skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
                 )
             except CardVerificationError as exc:
+                logger.warning("Invalid locator attestation: %s", type(exc).__name__)
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"invalid_locator_attestation: {exc}",
+                    detail="invalid_locator_attestation",
                 ) from exc
             if (
                 att["domain"].strip().lower() != verified.domain
@@ -1815,6 +1828,7 @@ def create_app(
                                 community_id=verified.community_id,
                                 api_base_url=verified.api_base_url,
                                 server_sig_fingerprint_sha384=verified.server_sig_fingerprint_sha384,
+                                server_sig_public_key=verified.server_sig_public_key,
                                 list_publicly=bool(body.list_publicly),
                                 allow_constellation_dms=True,
                                 source_nexus_id=identity.nexus_id,
@@ -1827,6 +1841,7 @@ def create_app(
                         loc.community_id = verified.community_id
                         loc.api_base_url = verified.api_base_url
                         loc.server_sig_fingerprint_sha384 = verified.server_sig_fingerprint_sha384
+                        loc.server_sig_public_key = verified.server_sig_public_key
                         loc.list_publicly = bool(body.list_publicly)
                         loc.allow_constellation_dms = True
                         loc.source_nexus_id = identity.nexus_id
@@ -1844,7 +1859,9 @@ def create_app(
                         issued_at=now,
                         expires_at=v_exp,
                     )
-                    roster_env = build_signed_mesh_roster(session, identity, now=now)
+                    roster_env = get_or_build_signed_mesh_roster(
+                        session, identity, signed_roster_cache, now=now
+                    )
                 else:
                     # Revoke any previously cached locator when opting out of Constellation DMs.
                     session.execute(
@@ -2183,7 +2200,7 @@ def create_app(
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_domain: {exc}",
+                detail="invalid_domain",
             ) from exc
 
         sf = _session_factory(request)
@@ -2212,6 +2229,8 @@ def create_app(
                 if listing is not None:
                     return bytes(listing.server_sig_public_key), None, None
                 assert loc is not None
+                if loc.server_sig_public_key is not None:
+                    return bytes(loc.server_sig_public_key), None, None
                 return None, str(loc.api_base_url), str(loc.server_sig_fingerprint_sha384)
 
         stored_sig_pub, loc_url, loc_fp = await asyncio.to_thread(_load_listing_key)
@@ -2237,9 +2256,10 @@ def create_app(
                     raise CardVerificationError("pubkey_mismatch")
                 stored_sig_pub = fetched_pub
             except (NexusTransportError, CardVerificationError, ValueError, KeyError) as exc:
+                logger.warning("Unlist origin verify failed: %s", type(exc).__name__)
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"unlist_origin_verify_failed: {exc}",
+                    detail="unlist_origin_verify_failed",
                 ) from exc
 
         try:
@@ -2257,9 +2277,10 @@ def create_app(
                     now=now,
                 )
         except CardVerificationError as exc:
+            logger.warning("Invalid unlist proof: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"invalid_unlist_proof: {exc}",
+                detail="invalid_unlist_proof",
             ) from exc
 
         def _commit_unlist() -> None:
@@ -2767,7 +2788,7 @@ def create_app(
             except CardVerificationError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"invalid_domain: {exc}",
+                    detail="invalid_domain",
                 ) from exc
         sf = _session_factory(request)
         with sf() as session:
@@ -2901,7 +2922,7 @@ def create_app(
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_domain: {exc}",
+                detail="invalid_domain",
             ) from exc
 
         sf = _session_factory(request)
@@ -2975,7 +2996,7 @@ def create_app(
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_domain: {exc}",
+                detail="invalid_domain",
             ) from exc
 
         sf = _session_factory(request)
@@ -3040,7 +3061,7 @@ def create_app(
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_domain: {exc}",
+                detail="invalid_domain",
             ) from exc
 
         sf = _session_factory(request)
@@ -3089,7 +3110,7 @@ def create_app(
         except CardVerificationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"invalid_domain: {exc}",
+                detail="invalid_domain",
             ) from exc
 
         sf = _session_factory(request)

@@ -98,6 +98,37 @@ class MeshStatusCache:
             self._cached = None
 
 
+class SignedRosterCache:
+    """TTL cache for the PQ-signed 1-hop ConstellationMeshRoster."""
+
+    def __init__(self, ttl_seconds: float = 300.0) -> None:
+        self._lock = Lock()
+        self._ttl_seconds = ttl_seconds
+        self._cached: tuple[dict[str, Any], int] | None = None
+
+    def get(self, now: int) -> dict[str, Any] | None:
+        if self._ttl_seconds <= 0:
+            return None
+        with self._lock:
+            if self._cached is None:
+                return None
+            roster, cached_at = self._cached
+            if 0 <= now - cached_at < self._ttl_seconds:
+                return roster
+            self._cached = None
+            return None
+
+    def set(self, roster: dict[str, Any], now: int) -> None:
+        if self._ttl_seconds <= 0:
+            return
+        with self._lock:
+            self._cached = (roster, now)
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._cached = None
+
+
 def _identity_secret(cfg: NexusSettings) -> str:
     s = cfg.NEXUS_SECRET_KEY.strip()
     if s:
@@ -228,6 +259,22 @@ def build_signed_mesh_roster(
     )
 
 
+def get_or_build_signed_mesh_roster(
+    session: Session,
+    identity: LoadedNexusIdentity,
+    cache: SignedRosterCache,
+    *,
+    now: int,
+) -> dict[str, Any]:
+    """Return a cached PQ-signed mesh roster or build and cache a fresh one."""
+    cached = cache.get(now)
+    if cached is not None:
+        return cached
+    roster = build_signed_mesh_roster(session, identity, now=now)
+    cache.set(roster, now)
+    return roster
+
+
 def is_domain_banned(session: Session, domain: str) -> bool:
     """Return True iff the domain has an active (un-relisted) ban tombstone."""
     tomb = session.get(ConstellationBanTombstone, domain)
@@ -291,11 +338,12 @@ def merge_sync_records(
     require_https: bool = False,
     local_nexus_id: str | None = None,
     skew_seconds: int = 300,
+    trust_peer_bans: bool = True,
 ) -> tuple[int, int]:
     """Merge tombstones and active non-banned locators received from a peered supernode."""
     accepted_tombs = 0
     max_delisted_at = now + max(0, int(skew_seconds))
-    for item in tombstones:
+    for item in tombstones if trust_peer_bans else ():
         if not isinstance(item, dict):
             continue
         domain = str(item.get("domain", "")).strip().lower()
@@ -329,6 +377,14 @@ def merge_sync_records(
             )
             accepted_tombs += 1
         else:
+            # Local tombstone sovereignty: remote peers can NEVER override or relist a
+            # tombstone issued by this Nexus node.
+            if local_nexus_id and existing.source_nexus_id == local_nexus_id:
+                continue
+            # Cross-peer relist guard: only the issuing peer may propagate a relist
+            # for its own tombstone.
+            if relisted_at is not None and existing.source_nexus_id != sender_nexus_id:
+                continue
             existing_latest = max(
                 int(existing.delisted_at),
                 int(existing.relisted_at) if existing.relisted_at is not None else 0,
@@ -550,6 +606,7 @@ async def sync_constellation_mesh_once(
                     require_https=(cfg.NEXUS_ENVIRONMENT == "production"),
                     local_nexus_id=identity.nexus_id,
                     skew_seconds=cfg.NEXUS_CLOCK_SKEW_SECONDS,
+                    trust_peer_bans=bool(getattr(cfg, "NEXUS_TRUST_PEER_BANS", True)),
                 )
                 session.commit()
             ok_count += 1
@@ -568,6 +625,9 @@ async def sync_constellation_mesh_once(
             fail_count += 1
 
     mesh_cache.invalidate()
+    roster_cache: SignedRosterCache | None = getattr(app_state, "signed_roster_cache", None)
+    if roster_cache is not None:
+        roster_cache.invalidate()
     return {"synced": ok_count, "failed": fail_count}
 
 

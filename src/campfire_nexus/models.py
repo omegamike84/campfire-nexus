@@ -208,6 +208,7 @@ class ConstellationLocator(Base):
     community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
     api_base_url: Mapped[str] = mapped_column(String(512), nullable=False)
     server_sig_fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    server_sig_public_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     list_publicly: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     allow_constellation_dms: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     source_nexus_id: Mapped[str] = mapped_column(String(96), nullable=False)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
@@ -120,12 +121,22 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._delegate.sleep(seconds)
 
 
+_SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        _SHARED_SSL_CONTEXT = httpx.create_ssl_context(verify=True)
+    return _SHARED_SSL_CONTEXT
+
+
 class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
     """httpx transport pinning connections to resolved IPs while preserving Host/SNI."""
 
     def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
         self._pool = httpcore.AsyncConnectionPool(
-            ssl_context=httpx.create_ssl_context(verify=True),
+            ssl_context=_get_shared_ssl_context(),
             network_backend=_PinnedAsyncNetworkBackend(expected_host, pinned_ips),
             retries=0,
         )
@@ -203,10 +214,12 @@ class HttpNexusCallbackClient:
 
         try:
             async with (
+                asyncio.timeout(bounded_timeout),
                 httpx.AsyncClient(
                     transport=transport,
                     follow_redirects=False,
                     timeout=bounded_timeout,
+                    trust_env=False,
                 ) as client,
                 client.stream("GET", normalized_url, headers=headers) as resp,
             ):
@@ -216,6 +229,8 @@ class HttpNexusCallbackClient:
                     headers={k.lower(): v for k, v in resp.headers.items()},
                     content=body,
                 )
+        except TimeoutError as exc:
+            raise NexusTransportError("Callback HTTP request timed out") from exc
         except httpx.HTTPError as exc:
             raise NexusTransportError(
                 f"Callback HTTP request failed: {type(exc).__name__}"
@@ -251,10 +266,12 @@ class HttpNexusCallbackClient:
 
         try:
             async with (
+                asyncio.timeout(bounded_timeout),
                 httpx.AsyncClient(
                     transport=transport,
                     follow_redirects=False,
                     timeout=bounded_timeout,
+                    trust_env=False,
                 ) as client,
                 client.stream("POST", normalized_url, headers=headers, content=content) as resp,
             ):
@@ -264,6 +281,8 @@ class HttpNexusCallbackClient:
                     headers={k.lower(): v for k, v in resp.headers.items()},
                     content=body,
                 )
+        except TimeoutError as exc:
+            raise NexusTransportError("Mesh sync HTTP request timed out") from exc
         except httpx.HTTPError as exc:
             raise NexusTransportError(
                 f"Mesh sync HTTP request failed: {type(exc).__name__}"
