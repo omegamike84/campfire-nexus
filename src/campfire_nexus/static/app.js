@@ -442,5 +442,254 @@
     }
     loadMeshStatus();
     loadTelemetry();
+
+    // Operator Admin panel (session-only bearer token, no storage persistence, DOM builders only)
+    let adminBearer = "";
+    const adminAuthForm = document.getElementById("admin-auth-form");
+    const adminStatus = document.getElementById("admin-status");
+    const adminWorkspace = document.getElementById("admin-workspace");
+
+    function adminHeaders(extra) {
+      return Object.assign(
+        { Accept: "application/json", Authorization: "Bearer " + adminBearer },
+        extra || {}
+      );
+    }
+
+    async function adminFetch(path, opts) {
+      const resp = await fetch(
+        path,
+        Object.assign({}, opts || {}, {
+          headers: adminHeaders((opts && opts.headers) || {}),
+        })
+      );
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      if (resp.status === 204) return null;
+      return resp.json();
+    }
+
+    async function refreshAdminAll() {
+      if (!adminBearer) return;
+      adminStatus.className = "muted";
+      adminStatus.textContent = "Loading admin data...";
+      try {
+        const [pending, reports, invites, approved] = await Promise.all([
+          adminFetch("/api/v1/nexus/admin/listings?status=pending_review"),
+          adminFetch("/api/v1/nexus/admin/reports?status=open"),
+          adminFetch("/api/v1/nexus/admin/invites"),
+          adminFetch("/api/v1/nexus/admin/approved-domains"),
+        ]);
+        adminWorkspace.hidden = false;
+        adminStatus.textContent = "Admin queue loaded.";
+        adminStatus.className = "muted status-ok";
+        renderAdminPending(pending.listings || []);
+        renderAdminReports(reports.reports || []);
+        renderAdminInvites(invites.invites || []);
+        renderAdminApproved(approved.domains || []);
+      } catch (_err) {
+        adminWorkspace.hidden = true;
+        adminStatus.textContent = "Unable to authenticate or load admin endpoints.";
+        adminStatus.className = "muted status-error";
+      }
+    }
+
+    function renderAdminPending(items) {
+      const box = document.getElementById("admin-pending-list");
+      clear(box);
+      if (!items.length) {
+        box.appendChild(el("p", "muted", "No servers waiting for manual approval."));
+        return;
+      }
+      for (const item of items) {
+        const row = el("div", "admin-row");
+        const meta = el("div");
+        meta.appendChild(el("strong", "", item.domain));
+        meta.appendChild(el("div", "domain", item.api_base_url || ""));
+        const actions = el("div", "tag-row");
+        const approveBtn = el("button", "btn btn-primary btn-xs", "Approve");
+        approveBtn.type = "button";
+        approveBtn.addEventListener("click", async function () {
+          try {
+            await adminFetch("/api/v1/nexus/admin/listings/" + encodeURIComponent(item.domain) + "/approve", { method: "POST" });
+            await refreshAdminAll();
+          } catch (_e) {
+            adminStatus.textContent = "Failed approving " + item.domain;
+            adminStatus.className = "muted status-error";
+          }
+        });
+        const delistBtn = el("button", "btn btn-secondary btn-xs", "Delist");
+        delistBtn.type = "button";
+        delistBtn.addEventListener("click", async function () {
+          try {
+            await adminFetch("/api/v1/nexus/admin/listings/" + encodeURIComponent(item.domain) + "/delist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ reason: "rejected_in_review" }),
+            });
+            await refreshAdminAll();
+          } catch (_e) {
+            adminStatus.textContent = "Failed delisting " + item.domain;
+            adminStatus.className = "muted status-error";
+          }
+        });
+        actions.appendChild(approveBtn);
+        actions.appendChild(delistBtn);
+        row.appendChild(meta);
+        row.appendChild(actions);
+        box.appendChild(row);
+      }
+    }
+
+    function renderAdminReports(items) {
+      const box = document.getElementById("admin-reports-list");
+      clear(box);
+      if (!items.length) {
+        box.appendChild(el("p", "muted", "No open abuse reports."));
+        return;
+      }
+      for (const rep of items) {
+        const row = el("div", "admin-row");
+        const meta = el("div");
+        meta.appendChild(el("strong", "", rep.domain + " — " + rep.reason));
+        if (rep.details) meta.appendChild(el("div", "muted", rep.details));
+        const delistBtn = el("button", "btn btn-secondary btn-xs", "Delist Domain");
+        delistBtn.type = "button";
+        delistBtn.addEventListener("click", async function () {
+          try {
+            await adminFetch("/api/v1/nexus/admin/listings/" + encodeURIComponent(rep.domain) + "/delist", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ reason: "abuse_report:" + rep.reason }),
+            });
+            await refreshAdminAll();
+          } catch (_e) {
+            adminStatus.textContent = "Failed delisting " + rep.domain;
+            adminStatus.className = "muted status-error";
+          }
+        });
+        row.appendChild(meta);
+        row.appendChild(delistBtn);
+        box.appendChild(row);
+      }
+    }
+
+    function renderAdminInvites(items) {
+      const box = document.getElementById("admin-invites-list");
+      clear(box);
+      if (!items.length) {
+        box.appendChild(el("p", "muted", "No invites minted yet."));
+        return;
+      }
+      for (const inv of items) {
+        const row = el("div", "admin-row");
+        const label = (inv.domain_lock || "any domain") + " · " + inv.uses_count + "/" + inv.max_uses + " used" + (inv.revoked_at ? " (revoked)" : "");
+        row.appendChild(el("span", "domain", label));
+        if (!inv.revoked_at) {
+          const revokeBtn = el("button", "btn btn-secondary btn-xs", "Revoke");
+          revokeBtn.type = "button";
+          revokeBtn.addEventListener("click", async function () {
+            try {
+              await adminFetch("/api/v1/nexus/admin/invites/" + encodeURIComponent(inv.id), { method: "DELETE" });
+              await refreshAdminAll();
+            } catch (_e) {
+              adminStatus.textContent = "Failed revoking invite.";
+              adminStatus.className = "muted status-error";
+            }
+          });
+          row.appendChild(revokeBtn);
+        }
+        box.appendChild(row);
+      }
+    }
+
+    function renderAdminApproved(items) {
+      const box = document.getElementById("admin-approved-list");
+      clear(box);
+      if (!items.length) {
+        box.appendChild(el("p", "muted", "No approved domains yet."));
+        return;
+      }
+      for (const dom of items) {
+        const row = el("div", "admin-row");
+        const meta = el("div");
+        meta.appendChild(el("strong", "", dom.domain));
+        meta.appendChild(el("div", "domain", dom.admission_method));
+        const rmBtn = el("button", "btn btn-secondary btn-xs", "Remove");
+        rmBtn.type = "button";
+        rmBtn.addEventListener("click", async function () {
+          try {
+            await adminFetch("/api/v1/nexus/admin/approved-domains/" + encodeURIComponent(dom.domain), { method: "DELETE" });
+            await refreshAdminAll();
+          } catch (_e) {
+            adminStatus.textContent = "Failed removing " + dom.domain;
+            adminStatus.className = "muted status-error";
+          }
+        });
+        row.appendChild(meta);
+        row.appendChild(rmBtn);
+        box.appendChild(row);
+      }
+    }
+
+    if (adminAuthForm) {
+      adminAuthForm.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        adminBearer = document.getElementById("admin-token").value.trim();
+        void refreshAdminAll();
+      });
+    }
+    const adminInviteForm = document.getElementById("admin-invite-form");
+    if (adminInviteForm) {
+      adminInviteForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const outEl = document.getElementById("admin-minted-token");
+        try {
+          const domainLock = document.getElementById("admin-invite-domain").value.trim() || null;
+          const maxUses = Number(document.getElementById("admin-invite-uses").value) || 1;
+          const expiresInHours = Number(document.getElementById("admin-invite-hours").value) || 168;
+          const res = await adminFetch("/api/v1/nexus/admin/invites", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ domain_lock: domainLock, max_uses: maxUses, expires_in_hours: expiresInHours }),
+          });
+          clear(outEl);
+          outEl.appendChild(el("span", "", "Minted token (copy now, shown once): "));
+          outEl.appendChild(el("code", "domain", res.token));
+          const copyBtn = el("button", "btn btn-secondary btn-xs", "Copy");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", function () {
+            copyTextWithFallback(String(res.token), copyBtn, "Copy");
+          });
+          outEl.appendChild(el("span", "", " "));
+          outEl.appendChild(copyBtn);
+          await refreshAdminAll();
+        } catch (_err) {
+          outEl.textContent = "Failed minting invite token.";
+          outEl.className = "muted status-error";
+        }
+      });
+    }
+    const adminApproveForm = document.getElementById("admin-approve-form");
+    if (adminApproveForm) {
+      adminApproveForm.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        const dom = document.getElementById("admin-approve-domain").value.trim();
+        if (!dom) return;
+        try {
+          await adminFetch("/api/v1/nexus/admin/approved-domains/" + encodeURIComponent(dom), {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bypass_subnet_quota: true, note: "admin_ui" }),
+          });
+          document.getElementById("admin-approve-domain").value = "";
+          await refreshAdminAll();
+        } catch (_err) {
+          adminStatus.textContent = "Failed approving domain.";
+          adminStatus.className = "muted status-error";
+        }
+      });
+    }
   });
 })();

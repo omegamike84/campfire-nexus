@@ -22,6 +22,7 @@ class CheckinRequest(BaseModel):
     list_publicly: bool = True
     allow_constellation_dms: bool = False
     locator_attestation: dict[str, Any] | None = None
+    invite_token: str | None = Field(default=None, max_length=256)
 
     @field_validator("admin_contact")
     @classmethod
@@ -32,7 +33,7 @@ class CheckinRequest(BaseModel):
 
 
 class CheckinResponse(BaseModel):
-    status: Literal["listed", "vouched"] = "listed"
+    status: Literal["listed", "vouched", "pending_review"] = "listed"
     domain: str
     expires_at: str
     verified_at: int
@@ -186,6 +187,82 @@ class AdminContactResponse(BaseModel):
     updated_at: int | None
 
 
+class AdminInviteCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    domain_lock: str | None = Field(default=None, max_length=253)
+    max_uses: int = Field(default=1, ge=1, le=1000)
+    expires_in_hours: int | None = Field(default=168, ge=1, le=8760)
+    note: str = Field(default="", max_length=256)
+
+
+class AdminInviteCreateResponse(BaseModel):
+    id: str
+    token: str
+    domain_lock: str | None = None
+    max_uses: int
+    uses_count: int
+    note: str
+    expires_at: int | None = None
+    created_at: int
+
+
+class AdminInviteItem(BaseModel):
+    id: str
+    domain_lock: str | None = None
+    max_uses: int
+    uses_count: int
+    note: str
+    expires_at: int | None = None
+    revoked_at: int | None = None
+    created_at: int
+
+
+class AdminInvitesResponse(BaseModel):
+    invites: list[AdminInviteItem]
+    total: int
+
+
+class AdminApprovedDomainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    server_sig_fingerprint_sha384: str | None = Field(default=None, min_length=96, max_length=96)
+    bypass_subnet_quota: bool = True
+    note: str = Field(default="", max_length=256)
+
+
+class AdminApprovedDomainItem(BaseModel):
+    domain: str
+    server_sig_fingerprint_sha384: str | None = None
+    admission_method: str
+    bypass_subnet_quota: bool
+    note: str
+    approved_at: int
+    updated_at: int
+
+
+class AdminApprovedDomainsResponse(BaseModel):
+    domains: list[AdminApprovedDomainItem]
+    total: int
+
+
+class AdminListingItem(BaseModel):
+    domain: str
+    api_base_url: str
+    status: str
+    list_publicly: bool
+    allow_constellation_dms: bool
+    callback_ip_prefix: str | None = None
+    first_seen_at: int
+    last_checkin_at: int
+    expires_at: int
+
+
+class AdminListingsResponse(BaseModel):
+    listings: list[AdminListingItem]
+    total: int
+
+
 class NexusInfoResponse(BaseModel):
     nexus_id: str
     nexus_url: str
@@ -193,6 +270,7 @@ class NexusInfoResponse(BaseModel):
     nexus_sig_public_key: str
     pqc_suite_version: str
     max_voucher_ttl_seconds: int
+    checkin_policy: str = "open"
     mesh_roster: dict[str, Any]
 
 
@@ -200,7 +278,9 @@ class ConstellationResolveResponse(BaseModel):
     domain: str
     community_id: str | None = None
     api_base_url: str
-    server_sig_fingerprint_sha384: str
+    server_sig_fingerprint_sha384: str | None = None
+    attested: bool = True
+    locator_attestation: dict[str, Any] | None = None
     expires_at: int
     source_nexus_id: str
 

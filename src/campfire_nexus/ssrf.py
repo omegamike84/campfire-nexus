@@ -141,6 +141,26 @@ def is_host_allowlisted(host: str, allowlist: Iterable[str]) -> bool:
     return bool(norm_host and norm_host in _normalize_allowlist(allowlist))
 
 
+def ip_to_subnet_prefix(ip_text: str) -> str | None:
+    """Map an IPv4 address to its ``/24`` prefix or an IPv6 address to its ``/48`` prefix."""
+    cleaned = (ip_text or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        return None
+    try:
+        parsed = _parse_literal_ip(cleaned)
+    except SsrfValidationError:
+        return None
+    if parsed is None:
+        return None
+    addr = _unwrap_ip(parsed)
+    mask = 24 if isinstance(addr, ipaddress.IPv4Address) else 48
+    return str(ipaddress.ip_network(f"{addr}/{mask}", strict=False))
+
+
 def validate_and_resolve_callback_url(
     url: str,
     *,

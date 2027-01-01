@@ -96,13 +96,14 @@ def parse_nexus_peers(
         if nexus_id in seen_ids:
             continue
         seen_ids.add(nexus_id)
-        result.append(
-            {
-                "url": url,
-                "nexus_id": nexus_id,
-                "accept_failover": accept_failover,
-            }
-        )
+        peer_entry: dict[str, object] = {
+            "url": url,
+            "nexus_id": nexus_id,
+            "accept_failover": accept_failover,
+        }
+        if "trust_bans" in entry and entry["trust_bans"] is not None:
+            peer_entry["trust_bans"] = bool(entry["trust_bans"])
+        result.append(peer_entry)
     return tuple(result)
 
 
@@ -142,10 +143,15 @@ class NexusSettings(BaseSettings):
     NEXUS_RATE_LIMIT_ADMIN_PER_MINUTE: int = Field(default=5, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_RESOLVE_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
     NEXUS_RATE_LIMIT_MESH_SYNC_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
+    NEXUS_RATE_LIMIT_INFO_PER_MINUTE: int = Field(default=60, ge=0, le=10_000)
+    NEXUS_ROSTER_CACHE_TTL_SECONDS: int = Field(default=300, ge=5, le=3600)
+    NEXUS_TRUST_PEER_BANS: bool = True
     NEXUS_PUBLIC_URL: str = ""
     NEXUS_PEERS: str = ""
     NEXUS_CONSTELLATION_VOUCHER_TTL_SECONDS: int = Field(default=21600, ge=300, le=43200)
     NEXUS_MESH_SYNC_INTERVAL_SECONDS: float = Field(default=60.0, ge=2.0, le=3600.0)
+    NEXUS_CHECKIN_POLICY: Literal["open", "invite_token", "manual_approval", "allowlist"] = "open"
+    NEXUS_MAX_DOMAINS_PER_IP_PREFIX: int = Field(default=5, ge=0, le=10_000)
     telemetry_daily_quota_per_ip: int = Field(
         default=24,
         ge=0,

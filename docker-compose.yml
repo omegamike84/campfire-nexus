@@ -91,10 +91,38 @@ services:
       - internal_db_net
       - egress_net
 
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: ["caddy"]
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      NEXUS_DOMAIN: ${NEXUS_DOMAIN:?Set NEXUS_DOMAIN when enabling the caddy profile}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.example:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      nexus:
+        condition: service_healthy
+    networks:
+      egress_net:
+        ipv4_address: 172.29.0.10
+
 volumes:
   nexus_pg_data:
+  caddy_data:
+  caddy_config:
 
 networks:
   internal_db_net:
     internal: true
   egress_net:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24

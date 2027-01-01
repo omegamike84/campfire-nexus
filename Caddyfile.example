@@ -1,0 +1,18 @@
+# Campfire Nexus — Optional Reverse Proxy Example (Caddy 2.10+)
+# Enable via:
+#   NEXUS_DOMAIN=nexus.example.org \
+#   NEXUS_TRUSTED_PROXY_CIDRS=172.29.0.10/32 \
+#   FORWARDED_ALLOW_IPS=172.29.0.10 \
+#   docker compose --profile caddy up -d --build
+
+{$NEXUS_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	reverse_proxy nexus:8080 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
